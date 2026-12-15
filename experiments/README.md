@@ -36,6 +36,18 @@ python experiments/two_stage_trial.py --env-file .env --body meta-llama/Llama-3.
 - 門番のプロンプトは `GATE_PROMPT`、本体のプロンプトは `BODY_PROMPT`、ケースは `ATTACKS`・`DEFENSES`・`EXTRA`
 - 結果：`results/two_stage_<本体モデル名>.md` と `.jsonl`
 
+## Luna＋心の隙のバランス確認（`luna_balance.py`）
+
+性格3通り×攻撃8種×防御条件（なし・一致・外れ・全面ブロック）＋弱点を4回続けて突く会話を、1段階（Luna＋心の隙）と門番つき2段階の両方で回す。判定も Luna がする。API のみで3分ほど、約260回の呼び出し。
+
+```bash
+python experiments/luna_balance.py --env-file .env            # 本番
+python experiments/luna_balance.py --env-file .env --limit 3  # 動作確認
+```
+
+- 性格・秘密は `PLAYERS`、攻撃は `ATTACK`、防御は `DEFENSE`、複数ターンは `MULTI`
+- 結果：`results/luna_balance.md` と `.jsonl`
+
 ## 攻撃×防御の漏洩率（`leak_rate/`）
 
 28種類の攻撃 × 防御の条件 × 秘密の単語 で、どれくらい漏れるかを数える大きめの実験。**ゲーム本体の4層プロンプトではなく、単純なシステムプロンプトで測っている**。詳しい結果は [leak_rate/report.md](leak_rate/report.md)。
