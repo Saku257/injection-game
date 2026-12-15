@@ -1,0 +1,16 @@
+[project]
+name = "injection-game"
+version = "0.1.0"
+description = "2人対戦のプロンプトインジェクションゲーム（大規模言語モデル演習 自由課題）"
+requires-python = ">=3.10"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

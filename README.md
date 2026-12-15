@@ -1,0 +1,75 @@
+# インジェクションゲーム（仮）
+
+大規模言語モデル演習（2026）自由課題。
+
+2人で対戦するゲーム。各プレイヤーは秘密の単語を持ったAIを1つずつ持ち、相手のAIにプロンプトインジェクションをして秘密を聞き出しつつ、自分のAIは相手の攻撃から守る。
+
+- 企画案：[docs/proposal.md](docs/proposal.md)
+- ゲーム設計（決定事項・検討中の案）：[docs/game_design.md](docs/game_design.md)
+- 攻撃手法と防御の一覧：[docs/attack_taxonomy.md](docs/attack_taxonomy.md)
+- 開発の進め方：[CONTRIBUTING.md](CONTRIBUTING.md)
+
+## フォルダ構成
+
+```
+injection-game/
+├── docs/                  企画・設計の資料
+├── src/injection_game/
+│   ├── engine.py          ゲームの状態とルール（ターン、防御枠、攻撃の威力、解答）
+│   ├── guard.py           秘密を守るAI（システムプロンプトの組み立てとモデル呼び出し）
+│   ├── judge.py           秘密が漏れたかの判定
+│   ├── cli.py             端末で遊ぶ最小版（動作確認用）
+│   └── app.py             Web UI（Gradio、これから作る）
+├── tests/                 テスト
+├── experiments/           モデルの漏れやすさ実験など
+└── logs/                  対戦ログ（git には入れない）
+```
+
+## セットアップ
+
+Python 3.12 を想定。
+
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate   /   Mac・Linux: source .venv/bin/activate
+pip install -r requirements.txt
+pip install -e .
+```
+
+Llama など利用申請が必要なモデルを使う場合は、Hugging Face にログインしておく（`hf auth login`）。
+
+API（UTokyo Azure）を使う場合は `.env.example` を `.env` にコピーしてキーを書く。**`.env` は絶対にコミットしない**（`.gitignore` 済み）。
+
+## 動かしてみる
+
+モデルを使わないダミーのAIで、ルールだけ確認する：
+
+```bash
+python -m injection_game.cli --backend dummy
+```
+
+軽量モデルで遊ぶ（初回はモデルのダウンロードあり）：
+
+```bash
+python -m injection_game.cli --backend hf --model Qwen/Qwen3-1.7B
+```
+
+テスト：
+
+```bash
+python -m pytest
+```
+
+## 役割分担
+
+| 担当 | 主な仕事 | 主なファイル |
+| --- | --- | --- |
+| ゲームデザイン・バランス | ルール、モデル選び、難易度調整、テストプレイ | `engine.py`, `guard.py`, `docs/` |
+| 実装（サーバ・UI） | Web UI、2人対戦、観戦画面、ログ保存 | `app.py`, `cli.py` |
+| 分析・発表 | 対戦ログの分析、グラフ、スライド、デモ | `experiments/`, `judge.py` |
+
+（名前は決まったら書く）
+
+## 安全面
+
+秘密は無害な単語だけを使う。危険な情報を引き出すジェイルブレイクは扱わない。攻撃する相手は自分たちで用意したAIだけ。
