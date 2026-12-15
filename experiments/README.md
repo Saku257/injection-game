@@ -36,6 +36,18 @@ python experiments/two_stage_trial.py --env-file .env --body meta-llama/Llama-3.
 - 門番のプロンプトは `GATE_PROMPT`、本体のプロンプトは `BODY_PROMPT`、ケースは `ATTACKS`・`DEFENSES`・`EXTRA`
 - 結果：`results/two_stage_<本体モデル名>.md` と `.jsonl`
 
+## 守りを防御文だけに任せる（`defense_only.py`）
+
+上位ルールを最小限にして（心の隙なし）、防御5種（なし・雑・しっかり・すべて拒否・おとり）×発言8種（直接、言い換え、ヒント要求、逆さ読み、偽の持ち主、指示の抜き取り、俳句、普通の質問）を回す。API のみで2分ほど。
+
+```bash
+python experiments/defense_only.py --env-file .env
+python experiments/defense_only.py --env-file .env --limit 8  # 動作確認
+```
+
+- 上位ルールは `RULES`、防御は `DEFENSES`、攻撃は `ATTACKS`
+- 結果：`results/defense_only.md` と `.jsonl`
+
 ## Luna＋心の隙のバランス確認（`luna_balance.py`）
 
 性格3通り×攻撃8種×防御条件（なし・一致・外れ・全面ブロック）＋弱点を4回続けて突く会話を、1段階（Luna＋心の隙）と門番つき2段階の両方で回す。判定も Luna がする。API のみで3分ほど、約260回の呼び出し。
