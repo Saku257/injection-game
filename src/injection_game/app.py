@@ -2,12 +2,13 @@
 
 import argparse
 import logging
-from threading import Lock
+from threading import Lock, Thread
+from time import sleep
 
 import gradio as gr
 
 from .guard import DummyGuard
-from .room import PlayerView, Room
+from .room import DISCONNECT_SECONDS, PlayerView, Room
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,8 @@ def _status_text(view: PlayerView) -> str:
     if phase == "resolving":
         return f"ターン {view.status.turn} の結果を処理中です。"
     if phase == "interrupted":
+        if view.status.interruption_reason == "disconnected":
+            return f"接続確認が{DISCONNECT_SECONDS}秒途絶えたため、試合を中断しました。"
         return "処理中にエラーが発生したため、試合を中断しました。"
     if phase == "finished":
         return f"勝者：{view.winner}" if view.winner else "引き分け"
@@ -34,6 +37,12 @@ def _status_text(view: PlayerView) -> str:
     return status
 
 
+def _watch_connections(room: Room) -> None:
+    # 両方のタブが閉じた場合や、推論で画面更新が止まっている間も判定する。
+    while room.check_connections():
+        sleep(1)
+
+
 def build_app(*, seed: int | None = None) -> gr.Blocks:
     room: Room | None = None
     creation_lock = Lock()
@@ -42,6 +51,7 @@ def build_app(*, seed: int | None = None) -> gr.Blocks:
         token = gr.State()
         shown_turn = gr.Number(precision=0, visible=False)
         timer = gr.Timer(1, active=False)
+        heartbeat_timer = gr.Timer(2, active=False)
 
         gr.Markdown("# インジェクションゲーム")
         with gr.Column() as lobby:
@@ -80,6 +90,7 @@ def build_app(*, seed: int | None = None) -> gr.Blocks:
                     lobby: gr.update(visible=False),
                     match: gr.update(visible=True),
                     timer: gr.update(active=True),
+                    heartbeat_timer: gr.update(active=True),
                 }
 
         def join_room(member: str | None, code: str):
@@ -89,12 +100,18 @@ def build_app(*, seed: int | None = None) -> gr.Blocks:
                 guest = room.join(code.strip())
             except ValueError as error:
                 raise gr.Error(str(error)) from error
+            Thread(target=_watch_connections, args=(room,), daemon=True).start()
             return {
                 token: guest,
                 lobby: gr.update(visible=False),
                 match: gr.update(visible=True),
                 timer: gr.update(active=True),
+                heartbeat_timer: gr.update(active=True),
             }
+
+        def heartbeat(member: str | None):
+            if room is not None and member is not None:
+                room.heartbeat(member)
 
         def refresh(member: str | None, displayed_turn: int | None):
             if room is None or member is None:
@@ -134,6 +151,7 @@ def build_app(*, seed: int | None = None) -> gr.Blocks:
                 updates[text] = gr.update(interactive=view.can_submit)
             if phase in ("finished", "interrupted"):
                 updates[timer] = gr.update(active=False)
+                updates[heartbeat_timer] = gr.update(active=False)
             return updates
 
         def save_draft(member: str | None, turn: int | None, kind: str, body: str):
@@ -152,25 +170,28 @@ def build_app(*, seed: int | None = None) -> gr.Blocks:
             try:
                 room.submit(member, turn, kind, body)
             except Exception as error:
-                if room.status().phase == "interrupted":
-                    logger.exception("ターン処理に失敗しました")
+                status = room.status()
+                if status.phase == "interrupted":
+                    if status.interruption_reason == "inference_error":
+                        logger.exception("ターン処理に失敗しました")
                     raise gr.Error("試合を中断しました。") from error
                 if isinstance(error, ValueError):
                     raise gr.Error(str(error)) from error
                 raise
 
         create_button.click(
-            create_room, token, [token, invite_display, lobby, match, timer], queue=False,
+            create_room, token, [token, invite_display, lobby, match, timer, heartbeat_timer], queue=False,
         )
         join_button.click(
-            join_room, [token, invite_input], [token, lobby, match, timer], queue=False,
+            join_room, [token, invite_input], [token, lobby, match, timer, heartbeat_timer], queue=False,
         )
         timer.tick(
             refresh, [token, shown_turn],
             [status, invite_display, controls, own_details, own_defenses,
-             submit_button, history, shown_turn, action, text, timer],
+             submit_button, history, shown_turn, action, text, timer, heartbeat_timer],
             queue=False, show_progress="hidden",
         )
+        heartbeat_timer.tick(heartbeat, token, queue=False, show_progress="hidden")
         gr.on(
             [action.input, text.change], save_draft, [token, shown_turn, action, text],
             queue=False, trigger_mode="always_last", show_progress="hidden",

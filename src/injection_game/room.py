@@ -8,10 +8,12 @@ from math import ceil
 from secrets import token_urlsafe
 from threading import Lock
 from time import monotonic
+from typing import Literal
 
 from .engine import Action, Game, GameConfig, Player, TurnResult
 
 TURN_SECONDS = 60
+DISCONNECT_SECONDS = 20
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,7 @@ class RoomStatus:
     phase: str
     turn: int | None
     deadline: float | None  # サーバーの単調時計上の時刻
+    interruption_reason: Literal["disconnected", "inference_error"] | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +72,7 @@ class Room:
         self._clock = clock
         self._lock = Lock()
         self._players = {self.host_token: self._game.players[0]}
+        self._last_heartbeat: dict[str, float] = {}
         self._drafts: dict[str, Action] = {}
         self._submissions: dict[str, Action | None] = {}
         self._status = RoomStatus("waiting", None, None)
@@ -112,8 +116,24 @@ class Room:
                 raise ValueError("すでに2人が参加しています")
             token = token_urlsafe(24)
             self._players[token] = self._game.players[1]
+            now = self._clock()
+            self._last_heartbeat = dict.fromkeys(self._players, now)
             self._start_turn()
             return token
+
+    def heartbeat(self, token: str) -> None:
+        """ブラウザからの自動接続確認を記録する。切断判定後は試合を再開しない。"""
+        with self._lock:
+            if token not in self._players:
+                raise ValueError("この部屋に参加していません")
+            now = self._clock()
+            if self._check_connections(now):
+                self._last_heartbeat[token] = now
+
+    def check_connections(self) -> bool:
+        """推論と独立した定期処理から呼ぶ。試合が進行中なら True。"""
+        with self._lock:
+            return self._check_connections(self._clock())
 
     def save_draft(self, token: str, turn: int, kind: str, text: str) -> None:
         with self._lock:
@@ -138,10 +158,13 @@ class Room:
     def tick(self) -> TurnResult | None:
         """定期呼び出しで締切を確認する。両者が休みのターンもここで進める。"""
         with self._lock:
+            now = self._clock()
+            if not self._check_connections(now):
+                return None
             deadline = self._status.deadline
             if deadline is None:
                 return None
-            if self._clock() < deadline and len(self._submissions) < len(self._game.players):
+            if now < deadline and len(self._submissions) < len(self._game.players):
                 return None
             for player in self._game.players:
                 if player.name not in self._submissions:
@@ -173,10 +196,15 @@ class Room:
         player = self._players.get(token)
         if player is None:
             raise ValueError("この部屋に参加していません")
-        if self._status.phase != "input" or self._status.turn != turn:
+        now = self._clock()
+        if (
+            not self._check_connections(now)
+            or self._status.phase != "input"
+            or self._status.turn != turn
+        ):
             raise ValueError("このターンは入力を受け付けていません")
         deadline = self._status.deadline
-        if deadline is not None and self._clock() >= deadline:
+        if deadline is not None and now >= deadline:
             raise ValueError("このターンの入力は締め切りました")
         if player.name in self._submissions:
             raise ValueError("このターンの行動は確定済みです")
@@ -192,15 +220,27 @@ class Room:
         self._status = RoomStatus("resolving", self._status.turn, None)
         return self._submissions
 
-    def _resolve_turn(self, actions: dict[str, Action | None]) -> TurnResult:
+    def _check_connections(self, now: float) -> bool:
+        if self._status.phase not in ("input", "resolving"):
+            return False
+        if any(now - last >= DISCONNECT_SECONDS for last in self._last_heartbeat.values()):
+            self._status = RoomStatus("interrupted", self._status.turn, None, "disconnected")
+            return False
+        return True
+
+    def _resolve_turn(self, actions: dict[str, Action | None]) -> TurnResult | None:
         # 推論中も別のリクエストが部屋の状態を確認できるよう、ここではロックを保持しない。
         try:
             result = self._game.resolve_turn(actions, self._guard)
         except Exception:
             with self._lock:
-                self._status = RoomStatus("interrupted", self._status.turn, None)
+                if not self._check_connections(self._clock()):
+                    return None
+                self._status = RoomStatus("interrupted", self._status.turn, None, "inference_error")
             raise
         with self._lock:
+            if not self._check_connections(self._clock()):
+                return None
             for player in self._game.players:
                 action = actions[player.name]
                 if action and action.kind == "attack":

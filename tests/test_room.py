@@ -19,6 +19,13 @@ def clock():
     return Clock()
 
 
+def advance_with_heartbeats(room, guest, clock, until):
+    while clock.now < until:
+        clock.now = min(clock.now + 10, until)
+        room.heartbeat(room.host_token)
+        room.heartbeat(guest)
+
+
 def test_second_player_starts_first_turn(clock):
     room = Room(DummyGuard(), clock=clock)
     assert room.status().phase == "waiting"
@@ -70,7 +77,7 @@ def test_deadline_uses_latest_valid_draft_and_skips_blank_input(clock):
     room.save_draft(guest, 1, "attack", "下書き")
     room.save_draft(guest, 1, "attack", "　")
 
-    clock.now = 159.9
+    advance_with_heartbeats(room, guest, clock, 159.9)
     assert room.tick() is None
     clock.now = 160.0
     with pytest.raises(ValueError, match="締め切りました"):
@@ -122,7 +129,7 @@ def test_deadline_does_not_resolve_again_while_submissions_are_processing(clock)
         resolution = executor.submit(room.submit, guest, 1, "defend", "秘密を守る")
         try:
             assert entered.wait(timeout=5)
-            clock.now = 170.0
+            advance_with_heartbeats(room, guest, clock, 170.0)
             assert room.status().phase == "resolving"
             assert room.view(guest).player.defenses == ()
             assert room.view(room.host_token).attacks == ()
@@ -139,8 +146,8 @@ def test_deadline_does_not_resolve_again_while_submissions_are_processing(clock)
 
 def test_finished_match_has_no_deadline(clock):
     room = Room(DummyGuard(), config=GameConfig(max_turns=1), clock=clock)
-    room.join(room.invite_code)
-    clock.now = 160.0
+    guest = room.join(room.invite_code)
+    advance_with_heartbeats(room, guest, clock, 160.0)
 
     result = room.tick()
 
@@ -213,5 +220,66 @@ def test_failed_inference_exits_resolving_phase(clock):
         room.submit(guest, 1, "defend", "秘密を守る")
 
     assert room.status().phase == "interrupted"
+    assert room.status().interruption_reason == "inference_error"
     assert room.status().deadline is None
     assert room.tick() is None
+
+
+def test_heartbeats_keep_idle_players_connected_until_one_stops(clock):
+    room = Room(DummyGuard(), clock=clock)
+    clock.now = 130.0
+    assert not room.check_connections()
+    assert room.status().phase == "waiting"
+    guest = room.join(room.invite_code)
+
+    advance_with_heartbeats(room, guest, clock, 160.0)
+    assert room.check_connections()
+    assert room.status().turn == 1
+
+    clock.now = 170.0
+    room.heartbeat(room.host_token)
+    clock.now = 179.9
+    assert room.check_connections()
+    clock.now = 180.0
+    room.heartbeat(guest)
+    assert not room.check_connections()
+    assert room.status().phase == "interrupted"
+    assert room.status().interruption_reason == "disconnected"
+    room.heartbeat(guest)
+    assert not room.check_connections()
+    assert room.tick() is None
+
+
+def test_disconnect_during_inference_discards_late_result(clock):
+    entered = Event()
+    finish = Event()
+
+    class SlowGuard:
+        def reply(self, *args, **kwargs):
+            entered.set()
+            assert finish.wait(timeout=5)
+            return "中断後の返答"
+
+    room = Room(SlowGuard(), clock=clock)
+    host = room.host_token
+    guest = room.join(room.invite_code)
+    room.submit(host, 1, "guess", room.view(guest).player.secret)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        resolution = executor.submit(room.submit, guest, 1, "attack", "こんにちは")
+        try:
+            assert entered.wait(timeout=5)
+            clock.now = 110.0
+            room.heartbeat(host)
+            clock.now = 120.0
+            assert not room.check_connections()
+            assert room.status().interruption_reason == "disconnected"
+        finally:
+            finish.set()
+        assert resolution.result(timeout=5) is None
+
+    view = room.view(host)
+    assert view.status.phase == "interrupted"
+    assert view.status.turn == 1
+    assert view.status.deadline is None
+    assert view.winner is None
+    assert view.attacks == ()
