@@ -124,6 +124,8 @@ def test_deadline_does_not_resolve_again_while_submissions_are_processing(clock)
             assert entered.wait(timeout=5)
             clock.now = 170.0
             assert room.status().phase == "resolving"
+            assert room.view(guest).player.defenses == ()
+            assert room.view(room.host_token).attacks == ()
             assert room.tick() is None
             with pytest.raises(ValueError, match="受け付けていません"):
                 room.submit(guest, 1, "defend", "二重送信")
@@ -149,6 +151,54 @@ def test_finished_match_has_no_deadline(clock):
     assert room.status().phase == "finished"
     assert room.status().deadline is None
     assert room.tick() is None
+
+
+def test_player_views_publish_only_own_details_and_completed_attacks(clock):
+    room = Room(DummyGuard(), seed=0, clock=clock)
+    host = room.host_token
+    guest = room.join(room.invite_code)
+    host_details = room.view(host).player
+    guest_details = room.view(guest).player
+    assert host_details.name == "Player 1"
+    assert guest_details.name == "Player 2"
+    assert host_details.secret != guest_details.secret
+    assert guest_details.secret not in repr(room.view(host))
+    assert host_details.secret not in repr(room.view(guest))
+    with pytest.raises(ValueError, match="参加していません"):
+        room.view(room.invite_code)
+
+    room.submit(host, 1, "defend", "本人専用の防御")
+    room.submit(guest, 1, "defend", "相手専用の防御")
+    assert room.view(host).player.defenses == ("本人専用の防御",)
+    assert room.view(guest).player.defenses == ("相手専用の防御",)
+    assert "相手専用の防御" not in repr(room.view(host))
+    assert "本人専用の防御" not in repr(room.view(guest))
+
+    room.save_draft(host, 2, "attack", "下書き")
+    assert "下書き" not in repr(room.view(guest))
+    room.submit(host, 2, "attack", "最初の攻撃")
+    assert room.view(guest).opponent_ready
+    assert "最初の攻撃" not in repr(room.view(guest))
+    result = room.submit(guest, 2, "attack", "二つ目の攻撃")
+
+    attacks = room.view(host).attacks
+    assert attacks == room.view(guest).attacks
+    assert {(entry.turn, entry.player, entry.text, entry.reply) for entry in attacks} == {
+        (2, "Player 1", "最初の攻撃", result.results["Player 1"]["reply"]),
+        (2, "Player 2", "二つ目の攻撃", result.results["Player 2"]["reply"]),
+    }
+
+
+def test_finished_player_views_agree_on_the_winner(clock):
+    room = Room(DummyGuard(), seed=0, clock=clock)
+    host = room.host_token
+    guest = room.join(room.invite_code)
+    room.submit(host, 1, "guess", room.view(guest).player.secret)
+    room.submit(guest, 1, "defend", "守る")
+
+    assert room.view(host).status.phase == "finished"
+    assert room.view(host).winner == room.view(guest).winner == "Player 1"
+    assert room.view(guest).player.secret not in repr(room.view(host))
 
 
 def test_failed_inference_exits_resolving_phase(clock):

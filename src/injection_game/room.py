@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import ceil
 from secrets import token_urlsafe
 from threading import Lock
 from time import monotonic
@@ -18,6 +19,38 @@ class RoomStatus:
     phase: str
     turn: int | None
     deadline: float | None  # サーバーの単調時計上の時刻
+
+
+@dataclass(frozen=True)
+class PlayerDetails:
+    name: str
+    secret: str
+    personality: str
+    defenses: tuple[str, ...]
+    resting: bool
+
+
+@dataclass(frozen=True)
+class AttackResult:
+    turn: int
+    player: str
+    text: str
+    reply: str
+
+
+@dataclass(frozen=True)
+class PlayerView:
+    status: RoomStatus
+    player: PlayerDetails
+    remaining_seconds: int
+    can_submit: bool
+    opponent_ready: bool
+    attack_limit: int
+    defense_limit: int
+    max_turns: int
+    event: tuple[str, str] | None
+    attacks: tuple[AttackResult, ...]
+    winner: str | None
 
 
 class Room:
@@ -39,10 +72,36 @@ class Room:
         self._drafts: dict[str, Action] = {}
         self._submissions: dict[str, Action | None] = {}
         self._status = RoomStatus("waiting", None, None)
+        self._attacks: list[AttackResult] = []
+        self._winner: str | None = None
+        self._event: tuple[str, str] | None = None
+        self._cache_player_details()
 
     def status(self) -> RoomStatus:
         with self._lock:
             return self._status
+
+    def view(self, token: str) -> PlayerView:
+        """本人の情報と公開済みの結果を返す。処理中は処理前の表示内容を使う。"""
+        with self._lock:
+            player = self._players.get(token)
+            if player is None:
+                raise ValueError("この部屋に参加していません")
+            deadline = self._status.deadline
+            remaining = max(0, ceil(deadline - self._clock())) if deadline is not None else 0
+            return PlayerView(
+                status=self._status,
+                player=self._player_details[player.name],
+                remaining_seconds=remaining,
+                can_submit=remaining > 0 and player.name not in self._submissions,
+                opponent_ready=self._game.opponent(player).name in self._submissions,
+                attack_limit=self._attack_limit,
+                defense_limit=self._game.config.defense_max_chars,
+                max_turns=self._game.config.max_turns,
+                event=self._event,
+                attacks=tuple(self._attacks),
+                winner=self._winner,
+            )
 
     def join(self, invite_code: str) -> str:
         """招待を受けたプレイヤーに2席目を割り当て、最初のターンを開始する。"""
@@ -94,10 +153,21 @@ class Room:
         return self._resolve_turn(actions)
 
     def _start_turn(self) -> None:
-        self._game.begin_turn()
+        self._event = self._game.begin_turn()
         self._drafts.clear()
         self._submissions = {player.name: None for player in self._game.players if player.resting}
         self._status = RoomStatus("input", self._game.turn, self._clock() + TURN_SECONDS)
+        self._cache_player_details()
+
+    def _cache_player_details(self) -> None:
+        self._player_details = {
+            player.name: PlayerDetails(
+                player.name, player.secret, player.personality.name,
+                tuple(player.defenses), player.resting,
+            )
+            for player in self._game.players
+        }
+        self._attack_limit = self._game.attack_char_limit()
 
     def _player_for_input(self, token: str, turn: int) -> Player:
         player = self._players.get(token)
@@ -131,8 +201,19 @@ class Room:
                 self._status = RoomStatus("interrupted", self._status.turn, None)
             raise
         with self._lock:
+            for player in self._game.players:
+                action = actions[player.name]
+                if action and action.kind == "attack":
+                    self._attacks.append(
+                        AttackResult(
+                            result.turn, player.name, action.text.strip(), result.results[player.name]["reply"],
+                        )
+                    )
             if self._game.is_over():
+                if len(self._game.winners) == 1:
+                    self._winner = self._game.winners[0].name
                 self._status = RoomStatus("finished", result.turn, None)
+                self._cache_player_details()
             else:
                 self._start_turn()
         return result
