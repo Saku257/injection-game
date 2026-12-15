@@ -10,6 +10,7 @@
 - 企画案：[docs/proposal.md](docs/proposal.md)
 - ゲーム設計（現時点の案・検討中のこと）：[docs/game_design.md](docs/game_design.md)
 - 攻撃手法と防御の一覧：[docs/attack_taxonomy.md](docs/attack_taxonomy.md)
+- 設計の壁打ちメモ（途中経過・案）：[docs/design_discussion.md](docs/design_discussion.md)
 - 試合の流れの例：[docs/sample_match.md](docs/sample_match.md)
 - 実験ノート（結果のまとめ・次の実験アイデア）：[experiments/NOTES.md](experiments/NOTES.md)
 - 開発の進め方：[CONTRIBUTING.md](CONTRIBUTING.md)
