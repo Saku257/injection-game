@@ -31,6 +31,7 @@ injection-game/
 │   ├── room.py            2人用の部屋とターンの進行
 │   └── app.py             Web UI（Gradio）
 ├── tests/                 テスト
+├── notebooks/             ColabでGPU推論を確認するノートブック
 ├── experiments/           モデルの漏れやすさ実験など
 └── logs/                  対戦ログ（git には入れない）
 ```
@@ -67,6 +68,28 @@ python -m injection_game.app --host 0.0.0.0
 試合中はブラウザが自動で接続確認を送ります。どちらかの接続確認が20秒途絶えるか、モデル処理でエラーが発生した場合は、理由を表示して試合を中断します。考えている間も接続確認が届いていれば試合は続きます。
 
 別端末から接続できない場合は、同じLANに接続しているかと、ホストのファイアウォールでTCPポート7860への接続が許可されているかを確認してください。現時点ではサーバ起動ごとに1部屋で、再戦する場合はサーバを再起動します。
+
+### Web版のモデルを選ぶ
+
+ホストが起動時にバックエンドとモデルを選ぶと、両プレイヤーが同じ設定で対戦します。Hugging Face のモデルは起動時に一度読み込み、CUDA が利用できる場合は GPU で動作します。初回はモデルのダウンロードが必要です。
+
+```bash
+# ダミーAI（既定）
+python -m injection_game.app --host 0.0.0.0 --backend dummy
+
+# ローカルモデル（Qwen または Llama）
+python -m injection_game.app --host 0.0.0.0 --backend hf --model Qwen/Qwen3-1.7B
+python -m injection_game.app --host 0.0.0.0 --backend hf --model meta-llama/Llama-3.2-1B-Instruct
+
+# 授業のAPI（モデル・デプロイ名は授業の案内に合わせる）
+python -m injection_game.app --host 0.0.0.0 --backend openai --model gpt-6-luna --env-file .env
+```
+
+Llama の重みをダウンロードするには、Hugging Face でモデルへのアクセスを取得し、実行する環境で `hf auth login` を行います。API 版は `AZURE_OPENAI_BASE_URL` と `AZURE_OPENAI_API_KEY` をホストの環境変数か `.env` に設定します。環境変数を設定済みなら `--env-file` は省略できます。
+
+### Colab で GPU 推論を確認する
+
+[colab_gpu.ipynb](notebooks/colab_gpu.ipynb) を Colab で開き、GPU ランタイムを選んで上から実行します。Web版と同じ `HFGuard` を使って、モデルが GPU に配置されたかと初回の応答時間を確認できます。作業ブランチを使う場合は、最初のセルの `branch` を変更してください。
 
 ### 端末で動かす
 

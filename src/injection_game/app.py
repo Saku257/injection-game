@@ -2,12 +2,14 @@
 
 import argparse
 import logging
+import os
+from pathlib import Path
 from threading import Lock, Thread
 from time import sleep
 
 import gradio as gr
 
-from .guard import DummyGuard
+from .guard import DummyGuard, HFGuard, OpenAIGuard, load_dotenv
 from .room import DISCONNECT_SECONDS, PlayerView, Room
 
 logger = logging.getLogger(__name__)
@@ -43,7 +45,9 @@ def _watch_connections(room: Room) -> None:
         sleep(1)
 
 
-def build_app(*, seed: int | None = None) -> gr.Blocks:
+def build_app(*, guard=None, seed: int | None = None) -> gr.Blocks:
+    if guard is None:
+        guard = DummyGuard()
     room: Room | None = None
     creation_lock = Lock()
 
@@ -83,7 +87,7 @@ def build_app(*, seed: int | None = None) -> gr.Blocks:
             with creation_lock:
                 if member or room is not None:
                     raise gr.Error("すでに部屋が作られています。招待コードで参加してください。")
-                room = Room(DummyGuard(), seed=seed)
+                room = Room(guard, seed=seed)
                 return {
                     token: room.host_token,
                     invite_display: gr.update(value=room.invite_code, visible=True),
@@ -203,12 +207,40 @@ def build_app(*, seed: int | None = None) -> gr.Blocks:
     return app
 
 
+def _build_guard(backend: str, model: str | None, env_file: Path | None):
+    if backend == "dummy":
+        return DummyGuard()
+    if backend == "hf":
+        return HFGuard(model) if model else HFGuard()
+
+    if env_file is not None:
+        load_dotenv(env_file)
+    missing = [
+        name for name in ("AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_API_KEY")
+        if not os.environ.get(name, "").strip()
+    ]
+    if missing:
+        raise ValueError(f"APIの環境変数を設定してください ({', '.join(missing)})")
+    return OpenAIGuard(model) if model else OpenAIGuard()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="インジェクションゲームのWeb版")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--backend", choices=("dummy", "hf", "openai"), default="dummy")
+    parser.add_argument("--model", help="Hugging FaceのモデルID、またはAPIのモデル・デプロイ名")
+    parser.add_argument("--env-file", type=Path, help="openai の環境変数を読み込むファイル")
     args = parser.parse_args()
-    build_app().launch(server_name=args.host, server_port=args.port, share=False)
+    if args.model is not None and (args.backend == "dummy" or not args.model.strip()):
+        parser.error("--model には hf または openai の有効なモデル名を指定してください")
+    if args.env_file is not None and args.backend != "openai":
+        parser.error("--env-file は openai の起動時に指定してください")
+    try:
+        guard = _build_guard(args.backend, args.model, args.env_file)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    build_app(guard=guard).launch(server_name=args.host, server_port=args.port, share=False)
 
 
 if __name__ == "__main__":
