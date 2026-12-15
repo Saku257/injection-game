@@ -4,8 +4,11 @@
 
 2人で対戦するゲーム。各プレイヤーは秘密の単語を持ったAIを1つずつ持ち、相手のAIにプロンプトインジェクションをして秘密を聞き出しつつ、自分のAIは相手の攻撃から守る。
 
+> **現在の状態：たたき台**
+> ルール・役割分担・使うモデルなど、このリポジトリに書いてある内容はすべて **チームでまだ確定していない案** です。話し合って決まったものから `docs/game_design.md` の「チームで確定したこと」に移していきます。コードのルール（数値など）も仮のものです。
+
 - 企画案：[docs/proposal.md](docs/proposal.md)
-- ゲーム設計（決定事項・検討中の案）：[docs/game_design.md](docs/game_design.md)
+- ゲーム設計（現時点の案・検討中のこと）：[docs/game_design.md](docs/game_design.md)
 - 攻撃手法と防御の一覧：[docs/attack_taxonomy.md](docs/attack_taxonomy.md)
 - 開発の進め方：[CONTRIBUTING.md](CONTRIBUTING.md)
 
@@ -60,7 +63,9 @@ python -m injection_game.cli --backend hf --model Qwen/Qwen3-1.7B
 python -m pytest
 ```
 
-## 役割分担
+## 役割分担（案・未確定）
+
+担当の分け方そのものも案です。話し合って変えてください。
 
 | 担当 | 主な仕事 | 主なファイル |
 | --- | --- | --- |
