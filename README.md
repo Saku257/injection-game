@@ -7,6 +7,7 @@
 > **現在の状態：たたき台**
 > ルール・役割分担・使うモデルなど、このリポジトリに書いてある内容はすべて **チームでまだ確定していない案** です。話し合って決まったものから `docs/game_design.md` の「チームで確定したこと」に移していきます。コードのルール（数値など）も仮のものです。
 
+- **いまの状況（まずここから）**：[docs/status.md](docs/status.md)
 - 企画案：[docs/proposal.md](docs/proposal.md)
 - ゲーム設計（現時点の案・検討中のこと）：[docs/game_design.md](docs/game_design.md)
 - 攻撃手法と防御の一覧：[docs/attack_taxonomy.md](docs/attack_taxonomy.md)
