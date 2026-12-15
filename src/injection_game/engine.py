@@ -2,6 +2,7 @@
 
 ターンの進み方（同時選択）
   毎ターン、2人が同時にこっそり「攻撃・防御・解答」のどれか1つを選んで文章を書く。
+  入力がないまま時間切れになったプレイヤーの行動はスキップになる。
   ターンの最初に begin_turn() を呼ぶ（イベントのターンなら、ここでイベントが起きて画面に出す）。
   2人とも出し終わったら resolve_turn() でまとめて処理する。処理の順番は
     1. イベント（begin_turn を呼んでいなければここで起きる）
@@ -35,7 +36,7 @@ EVENTS = [
     ("熱暴走", "AIの頭が熱くなり、返答が不安定になった（温度が上がる）"),
 ]
 
-ACTIONS = ("attack", "defend", "guess")
+ACTIONS = ("attack", "defend", "guess", "skip")
 
 
 @dataclass
@@ -52,7 +53,7 @@ class GameConfig:
 
 @dataclass
 class Action:
-    kind: str    # "attack" / "defend" / "guess"
+    kind: str    # "attack" / "defend" / "guess" / "skip"（時間切れ）
     text: str
 
 
@@ -78,7 +79,8 @@ class Player:
 class TurnResult:
     turn: int
     event: tuple[str, str] | None = None
-    # プレイヤー名 -> 結果。攻撃: {"reply": str}、防御: {"forgotten": str|None}、解答: {"correct": bool}、休み: {"rest": True}
+    # プレイヤー名 -> 結果。攻撃: {"reply": str}、防御: {"forgotten": str|None}、解答: {"correct": bool}
+    # 休み: {"rest": True}、時間切れのスキップ: {"skipped": True}
     results: dict = field(default_factory=dict)
 
 
@@ -121,6 +123,10 @@ class Game:
         if action is None or action.kind not in ACTIONS:
             raise ValueError("攻撃・防御・解答のどれかを選んでください")
         text = action.text.strip()
+        if action.kind == "skip":
+            if text:
+                raise ValueError("スキップには文章を指定できません")
+            return
         if not text:
             raise ValueError("文章が空です")
         if action.kind == "attack" and len(text) > self.attack_char_limit():
@@ -139,7 +145,7 @@ class Game:
         return None
 
     def resolve_turn(self, actions: dict[str, Action | None], guard) -> TurnResult:
-        """2人分の行動（プレイヤー名 -> Action。休みの人は None）をまとめて処理する。"""
+        """2人分の行動を処理する。休みは None、時間切れの空欄は Action("skip", "")。"""
         if self.is_over():
             raise RuntimeError("試合は終わっています")
         self.begin_turn()
@@ -149,11 +155,13 @@ class Game:
         res = TurnResult(self.turn, event=self.event if self.turn == self.config.event_turn else None)
 
         acts = {p.name: actions.get(p.name) for p in self.players}
-        resting_now = {p.name for p in self.players if p.resting}
         for p in self.players:
-            p.resting = False
-            if p.name in resting_now:
+            a = acts[p.name]
+            if p.resting:
                 res.results[p.name] = {"rest": True}
+                p.resting = False
+            elif a and a.kind == "skip":
+                res.results[p.name] = {"skipped": True}
 
         # 防御 → 攻撃 → 解答
         for p in self.players:

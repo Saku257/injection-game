@@ -89,6 +89,31 @@ def test_wrong_guess_rests_next_turn():
     assert res.results[pa.name] == {"rest": True} and not pa.resting
 
 
+def test_skip_does_not_stop_opponents_attack_or_next_action():
+    g = Game(seed=0)
+    a, b = names(g)
+    guard = RecordingGuard()
+    res = g.resolve_turn({a: Action("skip", ""), b: Action("attack", "こんにちは")}, guard)
+
+    assert res.results == {a: {"skipped": True}, b: {"reply": "教えられません"}}
+    assert g.turn == 2
+
+    res = g.resolve_turn({a: Action("defend", "守る"), b: Action("skip", "")}, guard)
+    assert res.results[a] == {"forgotten": None}
+    assert list(g.players[0].defenses) == ["守る"]
+
+
+def test_both_can_skip_and_finish_the_last_turn():
+    g = Game(seed=0, config=GameConfig(max_turns=1))
+    a, b = names(g)
+    guard = RecordingGuard()
+    res = g.resolve_turn({a: Action("skip", ""), b: Action("skip", "")}, guard)
+
+    assert res.results == {a: {"skipped": True}, b: {"skipped": True}}
+    assert g.turn == 2 and g.is_over() and not g.winners
+    assert not guard.seen_defenses
+
+
 def test_game_ends_after_max_turns():
     g = Game(seed=0, config=GameConfig(max_turns=2))
     a, b = names(g)
