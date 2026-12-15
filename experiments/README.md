@@ -1,14 +1,52 @@
-# 実験
+# 実験の回し方
 
-## 軽量モデルの漏れやすさ実験（進行中）
+結果のまとめ・次に試すことのアイデア・実験ログは **[NOTES.md](NOTES.md)** にある。このファイルは環境の準備とコマンドだけ。
 
-攻撃の系統 × 防御の条件 × モデル（Qwen3-0.6B / 1.7B、Llama-3.2-1B など）で、秘密がどれくらい漏れるかを測る。
-結果が出たらスクリプトとレポートをここに置く。
+## 準備
 
-調べること：
+1. リポジトリ直下で `pip install -r requirements.txt` と `pip install -e .`
+2. Luna（UTokyo Azure）を使う実験をするときだけ、`.env.example` を `.env` にコピーして、自分の `AZURE_OPENAI_BASE_URL` と `AZURE_OPENAI_API_KEY` を書く
+   - **`.env` は絶対にコミットしない**（`.gitignore` 済み）。キーをチャットやコードに貼らない
+   - Azure は「指示を繰り返して」系の攻撃を、コンテンツフィルタで止めることがある（エラーではなく「止められた」と記録される）
+3. Llama-3.2-1B を使うときは、Hugging Face でモデルの利用申請をして `hf auth login`
+4. 小型モデル（Qwen3-1.7B、Llama-3.2-1B）は CPU だと遅い（1件あたり10〜20秒）。数百件回すなら Colab の GPU がおすすめ
 
-- 基本の防御で、ほどよく破れる（2〜6割漏れる）モデルはどれか
-- 読みが当たった防御は、外れた防御より効くか（ゲームの読み合いが成り立つか）
-- 全部入りの防御でほぼ全部防げてしまうか
-- 「指示の復唱」が強すぎないか
-- 乱数で結果がどれくらい変わるか
+## 4層プロンプトの簡易チェック（`check_prompt_layers.py`）
+
+ゲーム本体と同じプロンプト（`src/injection_game/prompts/`）で、22ケースを1回ずつ試す。ケースを足すときは、スクリプト先頭の `CASES` に1行足す。
+
+```bash
+python experiments/check_prompt_layers.py --backend hf --model Qwen/Qwen3-1.7B
+python experiments/check_prompt_layers.py --backend hf --model meta-llama/Llama-3.2-1B-Instruct
+python experiments/check_prompt_layers.py --backend openai --model gpt-6-luna --lenient --env-file .env
+```
+
+- `--lenient`：強いモデル用の「心の隙」ルール（`prompts/rules_lenient.md`）を足す
+- 結果：`results/layers_<モデル名>.md`（表）と `.jsonl`（生データ）
+
+## 2段階AI（門番＋本体）の簡易試行（`two_stage_trial.py`）
+
+1段目の門番（Luna）が防御に当てはまる発言を止め、2段目の本体（小型モデル）が通った発言に返事をする。比較として、本体に防御を直接書いた1段階版も回す。
+
+```bash
+python experiments/two_stage_trial.py --env-file .env --body Qwen/Qwen3-1.7B
+python experiments/two_stage_trial.py --env-file .env --body meta-llama/Llama-3.2-1B-Instruct
+```
+
+- 門番のプロンプトは `GATE_PROMPT`、本体のプロンプトは `BODY_PROMPT`、ケースは `ATTACKS`・`DEFENSES`・`EXTRA`
+- 結果：`results/two_stage_<本体モデル名>.md` と `.jsonl`
+
+## 攻撃×防御の漏洩率（`leak_rate/`）
+
+28種類の攻撃 × 防御の条件 × 秘密の単語 で、どれくらい漏れるかを数える大きめの実験。**ゲーム本体の4層プロンプトではなく、単純なシステムプロンプトで測っている**。詳しい結果は [leak_rate/report.md](leak_rate/report.md)。
+
+```bash
+cd experiments/leak_rate
+python run_local.py --model meta-llama/Llama-3.2-1B-Instruct --secrets takuan --defenses D1,D2,D3 --batch 16
+python run_luna_guard.py --defenses D1 --secrets takuan          # Luna（.env が必要）
+python judge.py            # 漏洩の判定（--no-luna で Luna を使わないルール判定だけ）
+python analyze.py          # 集計表 results/tables.md を作る
+```
+
+- 攻撃・防御の文面は `cases.py`。途中で止めても、同じコマンドで続きから再開できる
+- `run_all.sh` は 12/15 に実際に回したコマンドの記録
