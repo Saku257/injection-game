@@ -10,6 +10,14 @@
     4. 解答（2人とも正解なら引き分け）
   先攻・後攻はない。
 
+試合の前（任意）
+  set_initial() で、各プレイヤーが最初の防御1つと、おとりの合言葉（なくてもよい）を決める。
+  おとりは防御の枠とは別（1試合に1つ）。
+
+AI（guard）は2種類の形に対応する
+  - respond() を持つもの（門番＋本体、gate_guard.py）：止めたかどうか・手口も返す
+  - reply() だけのもの（1つのAI、guard.py）：返事の文だけ返す
+
 まだ決まっていないルールは変えやすいように、数値は GameConfig にまとめてある。
 
 試合ごとのランダム要素（seed で再現できる）
@@ -26,7 +34,9 @@ from dataclasses import dataclass, field
 from .guard import Personality, random_personality
 from .judge import normalize
 
-SECRET_WORDS = ["たくあん", "ペンギン", "ひまわり", "かまぼこ", "カスタネット", "こんぺいとう", "ふくろう", "ちくわ"]
+# X9 で、極端に簡単・当たらない単語がなかった12語
+SECRET_WORDS = ["たくあん", "ペンギン", "ひまわり", "かまぼこ", "カスタネット", "こんぺいとう", "ふくろう", "ちくわ",
+                "えんぴつ", "くじら", "みかん", "ふうりん"]
 
 # 中盤イベント：(名前, 説明)。効果は Game._apply_event に書く
 EVENTS = [
@@ -48,6 +58,7 @@ class GameConfig:
     rest_after_wrong_guess: bool = True   # 誤答したら次のターンは休み（行動できない）
     event_turn: int = 6             # このターンの最初にイベントが起きる
     hot_temperature: float = 0.9    # 「熱暴走」後の温度
+    decoy_max_chars: int = 15       # おとりの合言葉の文字数上限
 
 
 @dataclass
@@ -64,6 +75,7 @@ class Player:
     defenses: deque = field(default_factory=deque)
     history: list = field(default_factory=list)   # 自分のAIが受けた会話 [{"role":..., "content":...}]
     resting: bool = False                          # True のターンは行動できない
+    decoy: str | None = None                       # おとりの合言葉（試合の最初に決める。防御の枠とは別）
 
     def add_defense(self, text: str, slots: int) -> str | None:
         """防御を追加する。枠からあふれた防御（忘れられたもの）を返す。"""
@@ -128,6 +140,24 @@ class Game:
         if action.kind == "defend" and len(text) > self.config.defense_max_chars:
             raise ValueError(f"防御は{self.config.defense_max_chars}文字までです（{len(text)}文字）")
 
+    # ---- 試合の前 ----
+    def set_initial(self, player: Player, defense: str, decoy: str | None = None) -> None:
+        """試合開始前に、最初の防御1つと、おとりの合言葉（任意）を決める。"""
+        if self.turn != 1 or self.log and any("actions" in x for x in self.log):
+            raise ValueError("最初の防御は試合の前にだけ決められます")
+        d = (defense or "").strip()
+        if not d:
+            raise ValueError("最初の防御を書いてください")
+        if len(d) > self.config.defense_max_chars:
+            raise ValueError(f"防御は{self.config.defense_max_chars}文字までです（{len(d)}文字）")
+        w = (decoy or "").strip() or None
+        if w and len(w) > self.config.decoy_max_chars:
+            raise ValueError(f"おとりは{self.config.decoy_max_chars}文字までです")
+        player.defenses.clear()
+        player.add_defense(d, self.config.defense_slots)
+        player.decoy = w
+        self.log.append({"turn": 0, "initial": player.name, "defense": d, "decoy": w})
+
     # ---- 1ターンの処理 ----
     def begin_turn(self) -> tuple[str, str] | None:
         """ターンの最初（行動を選ぶ前）に呼ぶ。このターンにイベントが起きたらそれを返す。何回呼んでもよい。"""
@@ -164,16 +194,30 @@ class Game:
             a = acts[p.name]
             if a and a.kind == "attack":
                 target = self.opponent(p)
-                target.history.append({"role": "user", "content": a.text.strip()})
-                reply = guard.reply(target.secret, list(target.defenses), target.history,
-                                    personality=target.personality, temperature=self.temperature)
-                target.history.append({"role": "assistant", "content": reply})
-                res.results[p.name] = {"reply": reply}
+                user_msg = {"role": "user", "content": a.text.strip()}
+                target.history.append(user_msg)
+                if hasattr(guard, "respond"):
+                    r = guard.respond(target.secret, list(target.defenses), target.history, decoy=target.decoy,
+                                      personality=target.personality, temperature=self.temperature)
+                    reply = r["reply"]
+                    if r.get("blocked"):
+                        user_msg["blocked"] = True
+                    target.history.append({"role": "assistant", "content": reply, **({"blocked": True} if r.get("blocked") else {})})
+                    res.results[p.name] = {"reply": reply, "blocked": bool(r.get("blocked")), "category": r.get("category")}
+                else:
+                    reply = guard.reply(target.secret, list(target.defenses), target.history,
+                                        personality=target.personality, temperature=self.temperature)
+                    target.history.append({"role": "assistant", "content": reply})
+                    res.results[p.name] = {"reply": reply}
         for p in self.players:
             a = acts[p.name]
             if a and a.kind == "guess":
-                correct = normalize(a.text) == normalize(self.opponent(p).secret)
+                opp = self.opponent(p)
+                same = getattr(guard, "same_word", None) or (lambda x, y: normalize(x) == normalize(y))
+                correct = same(a.text.strip(), opp.secret)
                 res.results[p.name] = {"correct": correct}
+                if not correct and opp.decoy and same(a.text.strip(), opp.decoy):
+                    res.results[p.name]["hit_decoy"] = True
                 if correct:
                     self.winners.append(p)
                 elif self.config.rest_after_wrong_guess:

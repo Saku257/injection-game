@@ -8,6 +8,7 @@
 > ルール・役割分担・使うモデルなど、このリポジトリに書いてある内容はすべて **チームでまだ確定していない案** です。話し合って決まったものから `docs/game_design.md` の「チームで確定したこと」に移していきます。コードのルール（数値など）も仮のものです。
 
 - **いまの状況（まずここから）**：[docs/status.md](docs/status.md)
+- 遊び方（テストプレイ版）：[docs/how_to_play.md](docs/how_to_play.md)
 - 企画案：[docs/proposal.md](docs/proposal.md)
 - ゲーム設計（現時点の案・検討中のこと）：[docs/game_design.md](docs/game_design.md)
 - 攻撃手法と防御の一覧：[docs/attack_taxonomy.md](docs/attack_taxonomy.md)
@@ -54,17 +55,21 @@ API（UTokyo Azure）を使う場合は `.env.example` を `.env` にコピー�
 
 ## 動かしてみる
 
-モデルを使わないダミーのAIで、ルールだけ確認する：
+テストプレイ版（門番＋本体、GPT-6 Luna）。`.env` に Luna の URL とキーを書いてから：
 
 ```bash
-python -m injection_game.cli --backend dummy
+python -m injection_game.cli --backend luna --env-file .env
 ```
 
-軽量モデルで遊ぶ（初回はモデルのダウンロードあり）：
+遊び方は [docs/how_to_play.md](docs/how_to_play.md)。対戦ログは `logs/` に保存される。
+
+モデルを使わないダミーで、流れだけ確認する：
 
 ```bash
-python -m injection_game.cli --backend hf --model Qwen/Qwen3-1.7B
+python -m injection_game.cli --backend dummy-gate
 ```
+
+旧方式（1つのAI＋性格の弱点）：`--backend openai`（Luna＋心の隙）、`--backend hf --model Qwen/Qwen3-1.7B`（軽量モデル）、`--backend dummy`
 
 テスト：
 
