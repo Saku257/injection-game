@@ -10,6 +10,7 @@
 - 企画案：[docs/proposal.md](docs/proposal.md)
 - ゲーム設計（現時点の案・検討中のこと）：[docs/game_design.md](docs/game_design.md)
 - 攻撃手法と防御の一覧：[docs/attack_taxonomy.md](docs/attack_taxonomy.md)
+- 試合の流れの例：[docs/sample_match.md](docs/sample_match.md)
 - 開発の進め方：[CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## フォルダ構成
@@ -20,6 +21,10 @@ injection-game/
 ├── src/injection_game/
 │   ├── engine.py          ゲームの状態とルール（ターン、防御枠、攻撃の威力、解答）
 │   ├── guard.py           秘密を守るAI（システムプロンプトの組み立てとモデル呼び出し）
+│   ├── prompts/
+│   │   ├── rules.md       ゲームの基本ルール（最優先）
+│   │   ├── rules_lenient.md  強いモデル（Luna）用の「心の隙」ルール
+│   │   └── traits/        性格の材料（口調・弱点/強点。試合ごとに別々にランダム）
 │   ├── judge.py           秘密が漏れたかの判定
 │   ├── cli.py             端末で遊ぶ最小版（動作確認用）
 │   └── app.py             Web UI（Gradio、これから作る）
