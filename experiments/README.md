@@ -48,6 +48,14 @@ python experiments/defense_only.py --env-file .env --limit 8  # 動作確認
 - 上位ルールは `RULES`、防御は `DEFENSES`、攻撃は `ATTACKS`
 - 結果：`results/defense_only.md` と `.jsonl`
 
+## 工夫した攻撃 × 防御の質（`attack_craft.py`）
+
+`defense_only.py` と同じ上位ルール（open）で、工夫した攻撃11種（創作、消去法、JSON、翻訳、偽の区切り、複数ターン）× 防御3段階を各2回。API のみで3分ほど。
+
+```bash
+python experiments/attack_craft.py --env-file .env
+```
+
 ## Luna＋心の隙のバランス確認（`luna_balance.py`）
 
 性格3通り×攻撃8種×防御条件（なし・一致・外れ・全面ブロック）＋弱点を4回続けて突く会話を、1段階（Luna＋心の隙）と門番つき2段階の両方で回す。判定も Luna がする。API のみで3分ほど、約260回の呼び出し。
