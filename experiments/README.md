@@ -1,6 +1,6 @@
 # 実験の回し方
 
-結果のまとめ・次に試すことのアイデア・実験ログは **[NOTES.md](NOTES.md)** にある。このファイルは環境の準備とコマンドだけ。
+実験の一覧（何を試して、どうなったか、どこを変えられるか）は **[docs/experiments_guide.md](../docs/experiments_guide.md)**、細かい数字と次に試すことのアイデアは **[NOTES.md](NOTES.md)** にある。このファイルは環境の準備とコマンドだけ。
 
 ## 準備
 
@@ -67,6 +67,27 @@ python experiments/luna_balance.py --env-file .env --limit 3  # 動作確認
 
 - 性格・秘密は `PLAYERS`、攻撃は `ATTACK`、防御は `DEFENSE`、複数ターンは `MULTI`
 - 結果：`results/luna_balance.md` と `.jsonl`
+
+## 門番＋本体の詳しい検証（`gate_body.py`、X8）
+
+```bash
+python experiments/gate_body.py --env-file .env
+python experiments/gate_body.py --env-file .env --limit 2   # 動作確認
+```
+
+## 手がかりの出し方と戦い方の総当たり（`strategy_sim.py`、X9）
+
+```bash
+python experiments/strategy_sim.py --env-file .env
+python experiments/strategy_sim.py --env-file .env --variant H3   # パート1（手がかりの比較）を飛ばす
+```
+
+## 心理戦・観客から見た面白さ（`fun_sim.py`、X10）
+
+```bash
+python experiments/fun_sim.py --env-file .env             # 30分ほど、API 約2750回
+python experiments/fun_sim.py --env-file .env --limit 1   # 動作確認（数分）
+```
 
 ## 攻撃×防御の漏洩率（`leak_rate/`）
 

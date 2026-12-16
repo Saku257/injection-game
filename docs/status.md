@@ -1,6 +1,6 @@
 # いまの状況（最終更新：12/15）
 
-このページだけ読めば、今どこまで進んでいるかが分かるようにまとめたもの。内容はすべて案で、チームで決めたことではない。
+このページだけ読めば、今どこまで進んでいるかが分かるようにまとめたもの。実験の結果は「こうやってみたらこうなった」という参考例で、従うべき結論ではない。内容はすべて案で、チームで決めたことではない。
 
 ## 3行で
 
@@ -24,7 +24,8 @@ git pull origin main
 | 1 | このページ | 全体の流れ |
 | 1.5 | [how_to_play.md](how_to_play.md) | テストプレイ版の遊び方と起動のしかた |
 | 2 | [gameplay_direction.md](gameplay_direction.md) | ゲーム性をどう出すかの考え（なぜ方向を変えたか、門番＋本体の仕組み、戦い方の相性表、実験で分かったこと） |
-| 3 | [experiments/NOTES.md](../experiments/NOTES.md) | 実験 X1〜X9 の結果のまとめと、次の実験アイデア |
+| 2.5 | [experiments_guide.md](experiments_guide.md) | 実験の一覧（何を試して、どうなったか、どう回すか、どこを変えれば別の条件を試せるか） |
+| 3 | [experiments/NOTES.md](../experiments/NOTES.md) | 実験 X1〜X10 の結果のまとめと、次の実験アイデア |
 | 4 | [design_discussion.md](design_discussion.md) | 壁打ちの細かい経緯（コメントや選択肢） |
 | 参考 | [game_design.md](game_design.md)、[sample_match.md](sample_match.md) | 最初の試作のルールと試合例（弱点方式のころのもの） |
 

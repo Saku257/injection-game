@@ -9,6 +9,7 @@
 
 - **いまの状況（まずここから）**：[docs/status.md](docs/status.md)
 - 遊び方（テストプレイ版）：[docs/how_to_play.md](docs/how_to_play.md)
+- **実験の一覧（参考データ。何を試して、どうなったか、どう回すか、どこを変えられるか）**：[docs/experiments_guide.md](docs/experiments_guide.md)
 - 企画案：[docs/proposal.md](docs/proposal.md)
 - ゲーム設計（現時点の案・検討中のこと）：[docs/game_design.md](docs/game_design.md)
 - 攻撃手法と防御の一覧：[docs/attack_taxonomy.md](docs/attack_taxonomy.md)
