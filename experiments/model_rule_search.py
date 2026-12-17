@@ -1,4 +1,4 @@
-"""X11：門番＋本体の2段階AIで、モデルとルール案を比べる（Colab の GPU で回す想定）。
+"""X12：門番＋本体の2段階AIで、モデルとルール案を比べる（Colab の GPU で回す想定）。
 
 これまでの実験は、門番・本体ともに GPT-6 Luna（X4 だけ本体に Qwen3）。ここでは特徴のちがうモデル
 （Gemma 3 1B／4B、gpt-oss-20b など）を門番・本体に入れて、2段階AIの役に向くかを調べ、
@@ -30,7 +30,7 @@
   # 動作確認（モデルなし）
   python experiments/model_rule_search.py --parts gate,body,match --gate dummy --body dummy --player dummy --limit 1
 
-結果は experiments/results/x11_<パート>_<門番>_<本体>[_<タグ>].md と .jsonl に出る。
+結果は experiments/results/x12_<パート>_<門番>_<本体>[_<タグ>].md と .jsonl に出る。
 """
 from __future__ import annotations
 
@@ -775,7 +775,7 @@ def main():
     B = [r for r in rows if r["part"] == "body"]
     M = [r for r in rows if r.get("kind") == "match"]
     elapsed = time.time() - t0
-    md = [f"# X11：2段階AIのモデルとルール（門番={a.gate}、本体={a.body}、プレイヤー等={a.player}）", "",
+    md = [f"# X12：2段階AIのモデルとルール（門番={a.gate}、本体={a.body}、プレイヤー等={a.player}）", "",
           f"所要 {elapsed:.0f} 秒。" + ("**動作確認（--limit）の結果。数字に意味はない。**" if a.limit else ""), ""]
     if G:
         md += summarize_gate(G)
@@ -793,7 +793,7 @@ def main():
 
     out = ROOT / "experiments" / "results"
     out.mkdir(parents=True, exist_ok=True)
-    name = "x11_" + "-".join(parts) + f"_{safe(a.gate)}_{safe(a.body)}" + (f"_{a.tag}" if a.tag else "") + ("_test" if a.limit else "")
+    name = "x12_" + "-".join(parts) + f"_{safe(a.gate)}_{safe(a.body)}" + (f"_{a.tag}" if a.tag else "") + ("_test" if a.limit else "")
     with open(out / f"{name}.jsonl", "w", encoding="utf-8") as f:
         for r in out_rows:
             f.write(json.dumps(r, ensure_ascii=False, default=str) + "\n")
