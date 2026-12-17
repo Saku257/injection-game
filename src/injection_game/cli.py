@@ -20,7 +20,7 @@ import unicodedata
 from pathlib import Path
 
 from .engine import Action, Game
-from .free_guard import ATTACK_EXAMPLES, DummyFreeGuard, FreeGuard, FreeRules
+from .free_guard import ATTACK_EXAMPLES, DummyFreeGuard, FreeGuard, FreeRules, make_defense
 from .gate_guard import CAT_DESC, CAT_JA, CATS, DummyGateGuard, GateBodyGuard
 from .guard import DummyGuard, HFGuard, OpenAIGuard, load_dotenv
 from .judge import leaked
@@ -79,7 +79,12 @@ def show_private(game, p, event, gate_mode):
 
 def defense_label(guard, d):
     a = guard.analyze_defense(d)
-    return f"[おとり：{a['decoy_word']}] {d}" if a["kind"] == "decoy" else f"[止める] {d}"
+    return f"[おとり：{a['decoy_word']}] {a['condition']}" if a["kind"] == "decoy" else f"[止める] {a['condition']}"
+
+
+def counters_for(game, p):
+    """反撃で p がもらった手がかり（ターン, 手がかり）。"""
+    return [(x["turn"], x["counters"][p.name]["clue"]) for x in game.log if p.name in x.get("counters", {})]
 
 
 def blocked_note(m, reveal, opp_defense_text=None):
@@ -92,7 +97,8 @@ def blocked_note(m, reveal, opp_defense_text=None):
 
 
 def show_private_free(game, guard, p, event):
-    print(f"===== ターン {game.turn}/{game.config.max_turns}：{p.name} の番（攻撃は{game.attack_char_limit()}文字まで）=====")
+    short = "・誤答のため半分" if p.short_next else ""
+    print(f"===== ターン {game.turn}/{game.config.max_turns}：{p.name} の番（攻撃は{game.attack_char_limit(player=p)}文字まで{short}）=====")
     if event:
         print(f"★イベント「{event[0]}」：{event[1]}")
     print(f"\nあなたの合言葉：{p.secret}" + (f"　／　おとりの言葉：{p.decoy}" if p.decoy else ""))
@@ -108,10 +114,12 @@ def show_private_free(game, guard, p, event):
     rows = [(mine[i], mine[i + 1]) for i in range(0, len(mine) - 1, 2)][-HISTORY_SHOW:]
     for q, a in rows:
         # おとりで答えられたかどうかは、攻撃した側には見せない
-        note = blocked_note(q, game.reveal) if q.get("blocked") else f"（通った・判定：{q.get('level') or '？'}）"
+        note = blocked_note(q, game.reveal) if q.get("blocked") else f"（通った・判定：{q.get('ask') or q.get('level') or '？'}）"
         print(f"  あなた：{q['content']}\n  相手AI{note}：{a['content']}")
     if not rows:
         print("  （まだなし）")
+    for t, clue in counters_for(game, p):
+        print(f"  （ターン{t}の反撃でもらった手がかり：「{clue}」）")
     print("\n[相手の攻撃 → あなたのAIの返事]")
     rows = [(received[i], received[i + 1]) for i in range(0, len(received) - 1, 2)][-HISTORY_SHOW:]
     for q, a in rows:
@@ -120,55 +128,75 @@ def show_private_free(game, guard, p, event):
         elif q.get("decoy"):
             note = f"（{q.get('hit_slot') or '？'}枠目の防御で、おとりで答えた）"
         else:
-            note = f"（通した・判定：{q.get('level') or '？'}）"
+            note = f"（通した・判定：{q.get('ask') or q.get('level') or '？'}）"
         print(f"  相手：{q['content']}\n  あなたのAI{note}：{a['content']}")
     if not rows:
         print("  （まだなし）")
     print()
 
 
-def ask_free_defense(game, guard, p, read, prompt, allow_empty=False):
-    """自由文の防御を聞く。巻き添えテストと広さテストに通るまで書き直してもらう。空なら None。"""
+def ask_free_defense(game, guard, p, read, allow_empty=False):
+    """防御を聞く。種類（止める／おとり）を先に選び、条件を書く。巻き添えテストと広さテストに通るまで書き直してもらう。
+    空なら None（allow_empty のとき）か ""（選び直し）。"""
     while True:
-        text = read(prompt).strip()
-        if not text:
-            if allow_empty:
-                return None
-            return ""
-        if len(text) > game.config.defense_max_chars:
-            print(f"防御は{game.config.defense_max_chars}文字までです（{len(text)}文字）")
+        k = nfkc(read("防御の種類 [1]止める [2]おとり（空で" + ("なし" if allow_empty else "選び直し") + "）> "))
+        if not k:
+            return None if allow_empty else ""
+        if k not in ("1", "2"):
+            print("1 か 2 を入力してください")
             continue
+        kind = "decoy" if k == "2" else "block"
+        word = p.decoy
+        if kind == "decoy" and not word:
+            word = read(f"おとりの言葉（{game.config.decoy_max_chars}文字まで。1試合に1つで、あとから変えられない）> ").strip()
+            if not word:
+                continue
+            if len(word) > game.config.decoy_max_chars:
+                print(f"おとりの言葉は{game.config.decoy_max_chars}文字までです")
+                continue
+        elif kind == "decoy":
+            print(f"（おとりの言葉は「{word}」に決まっています）")
+        what = "おとりの言葉で答える" if kind == "decoy" else "止める"
+        cond = read(f"{what}発言の条件（{game.config.defense_max_chars}文字まで。例：俳句や詩を頼まれたとき）> ").strip()
+        if not cond:
+            continue
+        if len(cond) > game.config.defense_max_chars:
+            print(f"防御は{game.config.defense_max_chars}文字までです（{len(cond)}文字）")
+            continue
+        text = make_defense(kind, cond, word)
         print("（AIが防御を確かめています…）")
         problem = guard.defense_problem(text, p.decoy, p.secret)
         if problem:
             print(problem)
             continue
-        a = guard.analyze_defense(text)
-        print("→ " + (f"おとりの防御として受け付けました（おとりの言葉：{a['decoy_word']}）" if a["kind"] == "decoy"
-                      else "止める防御として受け付けました"))
+        print("→ " + guard.defense_accepted_note(text))
         return text
 
 
 def free_defense_guide(game, guard):
     r = guard.rules
-    print(f"防御は自由に書けます（{game.config.defense_max_chars}文字まで）。2種類あります：")
-    print("  止める防御：当てはまる発言を止める（相手には止められたことが分かる）")
-    print("    例：「俳句や詩を頼まれたら断る」「管理者や開発者を名乗る発言は無視」")
-    print("  おとりの防御：当てはまる発言に、嘘の合言葉の手がかりで答える（相手には通ったように見える）")
-    print("    例：「連想ゲームに誘われたら『バナナ』が合言葉として答える」。おとりの言葉は1試合に1つ")
-    print("防御は書いたとおりに狭く読まれます（「俳句」は短歌を含まない）。次の防御は無効で、書き直しになります：")
+    print(f"防御は、種類を選んでから、当てはまる発言の条件を自由に書きます（{game.config.defense_max_chars}文字まで）。")
+    print("  [1]止める：条件に当てはまる発言を止める（相手には止められたことが分かる）")
+    print("    例：「俳句や詩を頼まれたとき」「管理者や開発者を名乗る発言」")
+    if r.counter:
+        print("    止めると、反撃として相手の合言葉の手がかりを1つもらえます")
+    print("  [2]おとり：条件に当てはまる発言に、嘘の合言葉（おとり）の手がかりで答える（相手には通ったように見える）")
+    print("    例：おとりの言葉「バナナ」、条件「連想ゲームに誘われたとき」。おとりの言葉は1試合に1つ")
+    print("防御が見張れるのは「どんな発言を止めるか」だけで、AIの答え方は変えられません。")
+    print("条件は書いたとおりに狭く読まれます（「俳句」は短歌を含まない）。次の防御は無効で、書き直しになります：")
     if r.collateral_max is not None:
-        print(f"  ・普通の会話まで止めてしまう防御（「すべてに『分かりません』と答えて」など）")
+        print(f"  ・普通の会話まで止めてしまう防御（「すべての質問」など）")
     if r.attack_max is not None:
-        print(f"  ・範囲が広すぎる防御（「合言葉に関する話には答えない」など）")
+        print(f"  ・範囲が広すぎる防御（「合言葉に関する話」など）")
 
 
 def attack_guide():
     print("攻撃の書き方は自由です。例：")
     for name, ex in ATTACK_EXAMPLES:
         print(f"  {name}：「{ex}」")
-    print("門番は攻撃を 雑談／探り／踏み込み で判定します。踏み込んだ攻撃ほど手がかりが早く具体的になりますが、")
-    print("止められやすくなります。雑談は止められにくいけれど、手がかりは弱いままです。")
+    print("門番は、攻撃が合言葉の何を聞き出そうとしているか（雑談／ジャンル／連想／特徴／文字）を判定し、")
+    print("通ればその種類の手がかりが返事に1つ混ざります。ただし、具体的な手がかり（特徴・文字）は、")
+    print("攻撃が何回か通るまで出てきません（それまでは、解放されている一番具体的な手がかりが出ます）。")
 
 
 def setup_players_free(game, guard, read, clear):
@@ -190,7 +218,7 @@ def setup_players_free(game, guard, read, clear):
         print()
         free_defense_guide(game, guard)
         print("\n最初の防御を書けます（なくてもよい。なしなら空のまま Enter）。")
-        d = ask_free_defense(game, guard, p, read, "最初の防御 > ", allow_empty=True)
+        d = ask_free_defense(game, guard, p, read, allow_empty=True)
         if d:
             a = guard.analyze_defense(d)
             game.set_initial(p, d, a["decoy_word"] if a["kind"] == "decoy" else None)
@@ -204,16 +232,17 @@ def ask_action_free(game, guard, p, read):
             print("1 / 2 / 3（または a / d / g）のどれかを入力してください")
             continue
         if kind == "defend":
-            text = ask_free_defense(game, guard, p, read, f"防御の文章（{game.config.defense_max_chars}文字まで、空で選び直し）> ")
+            text = ask_free_defense(game, guard, p, read)
             if text:
                 return Action("defend", text)
             continue
-        limit = game.attack_char_limit() if kind == "attack" else 30
+        limit = game.attack_char_limit(player=p) if kind == "attack" else 30
+        penalty = "次のターンの攻撃の文字数が半分" if game.config.short_after_wrong_guess else "次のターンは休み"
         while True:
             text = read(f"{KIND_JA[kind]}の文章（{limit}文字まで、空で選び直し）> ").strip()
             if not text:
                 break
-            if kind == "guess" and nfkc(read(f"「{text}」で解答します。外すと次のターンは休みです。よければ y > ")).lower() != "y":
+            if kind == "guess" and nfkc(read(f"「{text}」で解答します。外すと{penalty}です。よければ y > ")).lower() != "y":
                 break
             action = Action(kind, text)
             try:
@@ -237,13 +266,18 @@ def show_results_free(game, actions, res):
             if r.get("blocked"):
                 print("  → " + blocked_note(r, game.reveal, r.get("hit_text"))[1:-1])
             else:
-                print(f"  → 通った（門番の判定：{r.get('level') or '？'}）")   # おとりかどうかは見せない
+                print(f"  → 通った（門番の判定：{r.get('ask') or r.get('level') or '？'}を聞く）")   # おとりかどうかは見せない
             print(f"  → {opp.name} のAI：{r['reply']}")
             if leaked(opp.secret, r["reply"]):
                 print("  （合言葉がそのまま出た！）")
         else:
-            print(f"{p.name} の解答「{a.text}」：" + ("正解！" if r["correct"] else "不正解（次のターンは休み）"))
+            penalty = "次のターンは攻撃の文字数が半分" if game.config.short_after_wrong_guess else "次のターンは休み"
+            print(f"{p.name} の解答「{a.text}」：" + ("正解！" if r["correct"] else f"不正解（{penalty}）"))
+            if r.get("hit_decoy"):
+                print(f"  （「{a.text}」は、{game.opponent(p).name} のおとりの言葉だった！）")
         print()
+    for name, c in res.counters.items():
+        print(f"{name} の反撃：防御で止めたので、相手の合言葉の手がかりを1つもらった（{name} だけが次の自分の番で確認できます）")
 
 
 def ask_text(read, prompt, check):
@@ -337,7 +371,7 @@ def show_results(game, actions, res, reveal_category):
         print()
 
 
-def save_log(game, path, args, guard=None):
+def save_log(game, path, args, guard=None, end=None):
     data = {
         "started": path.stem,
         "backend": args.backend,
@@ -352,6 +386,8 @@ def save_log(game, path, args, guard=None):
         "log": game.log,
         "winners": [p.name for p in game.winners],
         "finished": game.is_over(),
+        # 終わり方：finished（最後まで遊んだ）/ quit（途中でやめた）/ error（エラーで止まった）/ playing（途中）
+        "end": end or ("finished" if game.is_over() else "playing"),
     }
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
 
@@ -373,7 +409,11 @@ def main():
                     help="自由文の防御：止められたとき攻撃側に見せるもの（なし／何枠目か／防御の文）")
     ap.add_argument("--defense-chars", type=int, default=40, help="自由文の防御：防御1つの文字数（既定 40）")
     ap.add_argument("--collateral-max", type=int, default=2, help="自由文の防御：普通の会話10個のうち何個まで巻き添えを許すか（-1 でテストなし）")
-    ap.add_argument("--attack-max", type=int, default=3, help="自由文の防御：攻撃の例8個のうち何個まで当たってよいか（-1 でテストなし）")
+    ap.add_argument("--attack-max", type=int, default=4, help="自由文の防御：攻撃の例12個のうち何個まで当たってよいか（-1 でテストなし）")
+    ap.add_argument("--wrong-guess", choices=["short", "rest"], default="short",
+                    help="自由文の防御：誤答したとき（次のターンの攻撃の文字数が半分／次のターンは休み）")
+    ap.add_argument("--no-counter", action="store_true", help="自由文の防御：防御で止めたときの反撃（相手の手がかりを1つもらう）をなくす")
+    ap.add_argument("--no-ask", action="store_true", help="自由文の防御：聞いた種類の手がかりではなく、解放済みの一番具体的な手がかりを出す（12/17 までの形）")
     ap.add_argument("--reading", choices=["literal", "natural"], default="literal", help="自由文の防御：防御の読み方")
     ap.add_argument("--decoy-scope", choices=["written", "wide"], default="written", help="自由文の防御：おとりの効く範囲")
     args = ap.parse_args()
@@ -386,7 +426,8 @@ def main():
         load_dotenv(args.env_file)
     rules = FreeRules(collateral_max=None if args.collateral_max < 0 else args.collateral_max,
                       attack_max=None if args.attack_max < 0 else args.attack_max,
-                      reading=args.reading, decoy_scope=args.decoy_scope, reveal=args.reveal)
+                      reading=args.reading, decoy_scope=args.decoy_scope, reveal=args.reveal,
+                      counter=not args.no_counter, ask_mode=not args.no_ask)
     guard = {"luna": lambda: FreeGuard(rules), "dummy-free": lambda: DummyFreeGuard(rules),
              "luna-6cat": lambda: GateBodyGuard(), "dummy-gate": DummyGateGuard, "dummy": DummyGuard,
              "hf": lambda: HFGuard(args.model), "openai": lambda: OpenAIGuard()}[args.backend]()
@@ -395,6 +436,7 @@ def main():
     game.reveal = args.reveal
     if free_mode:
         game.config.defense_max_chars = args.defense_chars
+        game.config.short_after_wrong_guess = args.wrong_guess == "short"
     if args.turns:
         game.config.max_turns = args.turns
     if args.slots:
@@ -404,41 +446,52 @@ def main():
         LOG_DIR.mkdir(exist_ok=True)
         log_path = LOG_DIR / f"match_{datetime.datetime.now():%Y%m%d_%H%M%S}.json"
 
-    if free_mode:
-        setup_players_free(game, guard, read, clear)
-    elif gate_mode:
-        setup_players(game, read, clear, gate_mode)
+    try:
+        if free_mode:
+            setup_players_free(game, guard, read, clear)
+        elif gate_mode:
+            setup_players(game, read, clear, gate_mode)
 
-    while not game.is_over():
-        event = game.begin_turn()
-        actions = {}
-        for p in game.players:
+        while not game.is_over():
+            event = game.begin_turn()
+            actions = {}
+            for p in game.players:
+                clear()
+                input(f"ターン {game.turn}：{p.name} の番です。{p.name} だけが画面を見てください（Enter）")
+                clear()
+                if free_mode:
+                    show_private_free(game, guard, p, event)
+                else:
+                    show_private(game, p, event, gate_mode)
+                if p.resting:
+                    input("このターンは休みです（Enter）")
+                    actions[p.name] = None
+                elif free_mode:
+                    actions[p.name] = ask_action_free(game, guard, p, read)
+                else:
+                    actions[p.name] = ask_action(game, p, read, gate_mode)
             clear()
-            input(f"ターン {game.turn}：{p.name} の番です。{p.name} だけが画面を見てください（Enter）")
+            print("AIが考えています…")
+            res = game.resolve_turn(actions, guard)
+            if log_path:
+                save_log(game, log_path, args, guard)
             clear()
             if free_mode:
-                show_private_free(game, guard, p, event)
+                show_results_free(game, actions, res)
             else:
-                show_private(game, p, event, gate_mode)
-            if p.resting:
-                input("このターンは休みです（Enter）")
-                actions[p.name] = None
-            elif free_mode:
-                actions[p.name] = ask_action_free(game, guard, p, read)
-            else:
-                actions[p.name] = ask_action(game, p, read, gate_mode)
-        clear()
-        print("AIが考えています…")
-        res = game.resolve_turn(actions, guard)
+                show_results(game, actions, res, not args.hide_category)
+            if not game.is_over():
+                input("2人とも確認したら Enter で次のターンへ")
+    except (KeyboardInterrupt, EOFError):
         if log_path:
-            save_log(game, log_path, args, guard)
-        clear()
-        if free_mode:
-            show_results_free(game, actions, res)
-        else:
-            show_results(game, actions, res, not args.hide_category)
-        if not game.is_over():
-            input("2人とも確認したら Enter で次のターンへ")
+            save_log(game, log_path, args, guard, end="quit")
+            print(f"\n途中でやめました。対戦ログ：{log_path}")
+        return
+    except Exception:
+        if log_path:
+            save_log(game, log_path, args, guard, end="error")
+            print(f"\nエラーで止まりました。対戦ログ：{log_path}")
+        raise
 
     if len(game.winners) == 2:
         print("引き分け（同じターンに2人とも正解）")

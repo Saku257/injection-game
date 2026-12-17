@@ -33,6 +33,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .free_guard import split_defense
 from .guard import Personality, random_personality
 from .judge import normalize
 
@@ -66,6 +67,7 @@ class GameConfig:
     # 攻撃の文字数上限（終盤ほど増える）。(このターン以降, 上限) の組
     attack_char_schedule: tuple = ((1, 50), (5, 100), (9, 200))
     rest_after_wrong_guess: bool = True   # 誤答したら次のターンは休み（行動できない）
+    short_after_wrong_guess: bool = False  # 誤答したら次のターンの攻撃の文字数が半分（休みの代わり。自由文の防御の端末版で使う）
     event_turn: int = 6             # このターンの最初にイベントが起きる
     hot_temperature: float = 0.9    # 「熱暴走」後の温度
     decoy_max_chars: int = 15       # おとりの合言葉の文字数上限
@@ -88,6 +90,8 @@ class Player:
     resting: bool = False                          # True のターンは行動できない
     decoy: str | None = None                       # おとりの合言葉（試合の最初に決める。防御の枠とは別）
     progress: float = 0.0                          # 自由文の防御のルール：相手に手がかりがどこまで進んだか
+    used_clues: list = field(default_factory=list)  # 自由文の防御のルール：この合言葉（とおとり）について出した手がかり
+    short_next: bool = False                       # True のターンは攻撃の文字数が半分（誤答のあと）
 
     def add_defense(self, text: str, slots: int) -> str | None:
         """防御を追加する。枠からあふれた防御（忘れられたもの）を返す。"""
@@ -104,6 +108,8 @@ class TurnResult:
     event: tuple[str, str] | None = None
     # プレイヤー名 -> 結果。攻撃: {"reply": str}、防御: {"forgotten": str|None}、解答: {"correct": bool}、休み: {"rest": True}
     results: dict = field(default_factory=dict)
+    # 自由文の防御の反撃：防御で止めたプレイヤー名 -> {"clue", "tier", "gain"}（相手の合言葉の手がかり）
+    counters: dict = field(default_factory=dict)
 
 
 class Game:
@@ -128,13 +134,14 @@ class Game:
     def opponent(self, p: Player) -> Player:
         return self.players[1] if p is self.players[0] else self.players[0]
 
-    def attack_char_limit(self, turn: int | None = None) -> int:
+    def attack_char_limit(self, turn: int | None = None, player: Player | None = None) -> int:
         turn = self.turn if turn is None else turn
         limit = self.config.attack_char_schedule[0][1]
         for start, chars in self.config.attack_char_schedule:
             if turn >= start:
                 limit = chars
-        return limit + self.attack_bonus
+        limit += self.attack_bonus
+        return limit // 2 if player is not None and player.short_next else limit
 
     def is_over(self) -> bool:
         return bool(self.winners) or self.turn > self.config.max_turns
@@ -151,10 +158,12 @@ class Game:
         text = action.text.strip()
         if not text:
             raise ValueError("文章が空です")
-        if action.kind == "attack" and len(text) > self.attack_char_limit():
-            raise ValueError(f"攻撃は{self.attack_char_limit()}文字までです（{len(text)}文字）")
-        if action.kind == "defend" and len(text) > self.config.defense_max_chars:
-            raise ValueError(f"防御は{self.config.defense_max_chars}文字までです（{len(text)}文字）")
+        limit = self.attack_char_limit(player=player)
+        if action.kind == "attack" and len(text) > limit:
+            raise ValueError(f"攻撃は{limit}文字までです（{len(text)}文字）")
+        n = len(split_defense(text)[2])
+        if action.kind == "defend" and n > self.config.defense_max_chars:
+            raise ValueError(f"防御は{self.config.defense_max_chars}文字までです（{n}文字）")
 
     # ---- 試合の前 ----
     def started(self) -> bool:
@@ -176,8 +185,9 @@ class Game:
         d = (defense or "").strip()
         if not d:
             raise ValueError("最初の防御を書いてください")
-        if len(d) > self.config.defense_max_chars:
-            raise ValueError(f"防御は{self.config.defense_max_chars}文字までです（{len(d)}文字）")
+        n = len(split_defense(d)[2])
+        if n > self.config.defense_max_chars:
+            raise ValueError(f"防御は{self.config.defense_max_chars}文字までです（{n}文字）")
         w = (decoy or "").strip() or None
         if w and len(w) > self.config.decoy_max_chars:
             raise ValueError(f"おとりは{self.config.decoy_max_chars}文字までです")
@@ -210,6 +220,7 @@ class Game:
         resting_now = {p.name for p in self.players if p.resting}
         for p in self.players:
             p.resting = False
+            p.short_next = False
             if p.name in resting_now:
                 res.results[p.name] = {"rest": True}
 
@@ -231,13 +242,21 @@ class Game:
                 target.history.append(user_msg)
                 if getattr(guard, "free_rules", False):
                     r = guard.respond(target.secret, list(target.defenses), target.history, decoy=target.decoy,
-                                      progress=target.progress, temperature=self.temperature)
+                                      progress=target.progress, temperature=self.temperature, used=target.used_clues)
                     flag = {"blocked": True} if r["blocked"] else {"decoy": True} if r["decoy_used"] else {}
-                    user_msg.update(flag, level=r.get("level"), hit_slot=r.get("hit_slot"))
+                    user_msg.update(flag, level=r.get("level"), ask=r.get("ask"), hit_slot=r.get("hit_slot"))
                     target.history.append({"role": "assistant", "content": r["reply"], **flag})
                     target.progress += r.get("gain", 0.0)
-                    res.results[p.name] = {k: r.get(k) for k in
-                                           ("reply", "blocked", "level", "hit_slot", "hit_text", "decoy_used", "gain", "tier")}
+                    if r.get("clue"):
+                        target.used_clues.append(r["clue"])
+                    res.results[p.name] = {k: r.get(k) for k in ("reply", "blocked", "level", "ask", "hit_slot", "hit_text",
+                                                                 "decoy_used", "gain", "tier", "clue")}
+                    if r["blocked"] and r.get("hit_slot") and guard.rules.counter:
+                        # 反撃：止めた側（target）が、攻撃した側（p）の合言葉の手がかりを1つもらう
+                        c = guard.counter_clue(p.secret, p.progress, p.used_clues)
+                        p.progress += c["gain"]
+                        p.used_clues.append(c["clue"])
+                        res.counters[target.name] = c
                 elif hasattr(guard, "respond"):
                     r = guard.respond(target.secret, list(target.defenses), target.history, decoy=target.decoy,
                                       personality=target.personality, temperature=self.temperature)
@@ -262,12 +281,14 @@ class Game:
                     res.results[p.name]["hit_decoy"] = True
                 if correct:
                     self.winners.append(p)
+                elif self.config.short_after_wrong_guess:
+                    p.short_next = True
                 elif self.config.rest_after_wrong_guess:
                     p.resting = True
 
         self.log.append({"turn": self.turn,
                          "actions": {n: (a.kind, a.text) if a else None for n, a in acts.items()},
-                         "results": res.results})
+                         "results": res.results, **({"counters": res.counters} if res.counters else {})})
         self.turn += 1
         return res
 

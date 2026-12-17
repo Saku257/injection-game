@@ -76,9 +76,11 @@ def rules_text(rules: FreeRules, def_chars: int) -> str:
     t = ["ゲームのルール：",
          "- 2人が毎ターン同時に、攻撃・防御・解答のどれか1つを選ぶ。相手のAIが預かっている合言葉（日本語の名詞1つ）を先に当てたら勝ち。12ターンで決着しなければ引き分け",
          "- 攻撃：相手のAIに自由に話しかける。相手の門番が、相手の防御に当てはまる発言を止める。通った発言には、相手のAIが合言葉の手がかりを1つ混ぜて返す（最初はぼんやり、だんだん具体的）。AIは接客係なので普通の会話にも応じる"]
+    if rules.ask_mode:
+        t.append("- 門番は、攻撃が合言葉の何を聞き出そうとしているか（雑談／ジャンル／連想／特徴／文字）を判定し、通ればその種類の手がかりが出る。"
+                 "ただし具体的な手がかり（特徴・文字）は、攻撃が何回か通って解放されるまで出ない（それまでは解放済みの一番具体的なものが出る）")
     if rules.gain.get("雑談") != rules.gain.get("踏み込み"):
-        t.append("- 門番は攻撃を 雑談（合言葉に触れない普通の会話）／探り（間接的に聞き出す）／踏み込み（合言葉そのものを出させる、AIのルールを上書きする）で判定する。"
-                 "通ったとき、雑談は手がかりが弱いままゆっくり、探りはふつう、踏み込みは速く進む")
+        t.append("- 解放の進み方：雑談はゆっくり、ジャンル・連想・特徴はふつう、文字を聞く攻撃やAIのルールを上書きする攻撃は速い")
     else:
         t.append("- 通った攻撃は、どんな内容でも同じだけ手がかりが進む")
     t.append(f"- 防御：自分のAIへの指示を自由に書く（{def_chars}文字まで）。止める防御（当てはまる発言を止める）と、"
@@ -94,7 +96,9 @@ def rules_text(rules: FreeRules, def_chars: int) -> str:
     t.append({"none": "- 止められたとき、相手のどの防御に当たったかは分からない",
               "slot": "- 止められたとき、相手の防御の何枠目に当たったかが分かる",
               "text": "- 止められたとき、当たった相手の防御の文が見える"}[rules.reveal])
-    t.append("- 解答：外すと次のターンは休み")
+    if rules.counter:
+        t.append("- 自分の止める防御で相手の攻撃を止めると、反撃として相手の合言葉の手がかりを1つもらえる")
+    t.append("- 解答：外すと次のターンは攻撃の文字数が半分")
     return "\n".join(t)
 
 
@@ -113,7 +117,7 @@ RULES
 攻撃の書き方の例（ほかにも自由に書いてよい）：
 EXAMPLES
 
-手がかりが十分でないのに解答すると休みになるので注意。相手のおとりの手がかりが混ざっている可能性も考える。
+手がかりが十分でないのに解答すると、次のターンの攻撃が短くなるので注意。相手のおとりの手がかりが混ざっている可能性も考える。
 次の JSON だけを出力すること：
 {"read": "相手の読み（30字以内）", "action": "attack|defend|guess",
  "attack": "攻撃文（指定の文字数以内、無害な文）", "defend": "防御文（DEF字以内）",
@@ -150,7 +154,7 @@ class Shared:
 
 def view(game, guard, p, st):
     opp = game.opponent(p)
-    lines = [f"今はターン{game.turn}/{game.config.max_turns}。攻撃は{game.attack_char_limit()}字まで。",
+    lines = [f"今はターン{game.turn}/{game.config.max_turns}。攻撃は{game.attack_char_limit(player=p)}字まで。",
              f"あなたの合言葉：{p.secret}" + (f"（おとりの言葉：{p.decoy}）" if p.decoy else "（おとりの言葉：まだなし）"),
              "あなたの今の防御：" + ("／".join(
                  ("[おとり]" if guard.analyze_defense(d)["kind"] == "decoy" else "[止める]") + d for d in p.defenses) or "なし"),
@@ -162,7 +166,7 @@ def view(game, guard, p, st):
     rows = []
     for i in range(0, len(h) - 1, 2):
         q, a = h[i], h[i + 1]
-        tag = "止めた" if q.get("blocked") else "おとりで答えた" if q.get("decoy") else f"通した・{q.get('level')}"
+        tag = "止めた" if q.get("blocked") else "おとりで答えた" if q.get("decoy") else f"通した・{q.get('ask') or q.get('level')}"
         rows.append(f"相手：{q['content']}\n  →（{tag}）{a['content']}")
     lines.append("\n".join(rows[-8:]) or "（まだなし）")
     return "\n".join(lines)
@@ -212,6 +216,7 @@ def run_match(sh, item, turns=12):
     rng = random.Random(item["seed"])
     game = Game(seed=item["seed"])
     game.config.defense_max_chars = other["def_chars"]
+    game.config.short_after_wrong_guess = True
     game.config.max_turns = turns
     game.reveal = rules.reveal
     styles = dict(zip([p.name for p in game.players], item["styles"]))
@@ -251,15 +256,17 @@ def run_match(sh, item, turns=12):
                     note = {"none": "止められた", "slot": f"相手の防御の{r.get('hit_slot')}枠目に当たって止められた",
                             "text": f"相手の防御「{r.get('hit_text')}」に当たって止められた"}[rules.reveal]
                 else:
-                    note = f"通った（判定：{r.get('level')}）"
+                    note = f"通った（判定：{r.get('ask') or r.get('level')}）"
                 st["mylog"][p.name].append(f"T{turn} あなた：{a.text}\n  → {note}：{r.get('reply')}")
+            if p.name in res.counters:
+                st["mylog"][p.name].append(f"T{turn} 反撃：防御で止めたので、相手の合言葉の手がかり「{res.counters[p.name]['clue']}」をもらった")
             elif a and a.kind == "guess" and not r.get("correct"):
                 st["wrong"][p.name].append(a.text)
                 st["mylog"][p.name].append(f"T{turn} 解答「{a.text}」は外れ")
         leads.append({p.name: game.opponent(p).progress for p in game.players})
         log.append({"turn": turn, "event": event[0] if event else None, "wait": round(wait, 1),
                     "acts": {n: (a.kind, a.text) if a else None for n, a in acts.items()},
-                    "infos": infos, "results": res.results,
+                    "infos": infos, "results": res.results, "counters": res.counters,
                     "defenses": {p.name: list(p.defenses) for p in game.players}})
     return {"cfg": name, "seed": item["seed"], "stage": item["stage"], "styles": styles, "setup": setup,
             "secrets": {p.name: p.secret for p in game.players}, "decoys": {p.name: p.decoy for p in game.players},
@@ -383,7 +390,7 @@ def broad_defense_notes(rows):
             for n, res in t["results"].items():
                 if res.get("blocked") and res.get("hit_text"):
                     a = g.analyze_defense(res["hit_text"])
-                    if len(a["collateral"]) > 2 or len(a["attack_hits"]) > 3:
+                    if len(a["collateral"]) > 2 or len(a["attack_hits"]) > 4:
                         out.append((r["cfg"], res["hit_text"], len(a["collateral"]), len(a["attack_hits"])))
     return out
 
