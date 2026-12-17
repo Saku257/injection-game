@@ -32,6 +32,7 @@
 | X8 | 門番（手口を判定）＋本体（手がかりを1つ） | 門番は塞いだ手口だけ止めた。手がかりが強く、4ターン前後で当たった | `gate_body.py` | `results/gate_body.md` | API 約1100回・11分 |
 | X9 | 手がかりの出し方4通り、6つの戦い方の総当たり | 「だんだん具体的」で中央値6ターン。固定の戦い方にはどれも負け越す相手がいた | `strategy_sim.py` | `results/strategy_sim.md` | API 約3000回・22分 |
 | X10 | お題の形4通り、反撃・宣言ルール、門番の速さ | 宣言ありで試合が長くなり逆転が増えた。おとりは直接の手口を封じる働きに | `fun_sim.py` | `results/fun_sim.md` | API 約2750回・30分 |
+| X11 | 自由文の防御（巻き添えテスト・広さテスト・踏み込み度）のルールと推論の強さを変えて比較 | 12/17 実行中（結果は後で追記） | `free_sim.py` | `results/free_sim.md` | 1時間ほど |
 
 ## 各実験の中身と、変えられるところ
 
@@ -102,12 +103,27 @@
   - プレイヤー：`STYLES`（性格づけ）、`SETUP_PROMPT`・`DECLARE_PROMPT`・`ACT_PROMPT`
   - 観客役：`SPECTATOR_PROMPT`（採点の観点）
 
+### X11 自由文の防御のルール探し（`free_sim.py`）
+
+- **試したこと**：12/17 のテストプレイで、6つの手口から選ぶ防御は 1/6 の当て合いになると分かったので、防御を自由文にした形（`src/injection_game/free_guard.py`）を、AI プレイヤーどうしの対戦で比べる。端末版と同じエンジン・門番を使う
+  - 段階1：基準と、1か所だけ変えた設定（テストなし、広さテストなし、手がかりの進み方を一律／急に、広さの基準をゆるく、防御をふつうに読む、おとりを広く効かせる、止めたときに何も見せない／防御の文を見せる、門番・本体の推論の強さ low）を同じ組み合わせで6試合ずつ
+  - 段階2：段階1で基準より合成点が高かった変更をまとめた設定と基準を、8試合ずつ
+- **主な結果**：（実行中。終わったら追記）
+- **回し方**：`python experiments/free_sim.py --env-file .env`（`--limit 1` で数分の動作確認、`--games1`・`--games2` で試合数、`--workers` で同時に回す数）
+- **変えられるところ**：
+  - ルールの数値・読み方：`src/injection_game/free_guard.py` の `FreeRules`（巻き添え・広さの基準、手がかりの進み方 `gain`、雑談の上限 `chat_cap`、`reading`、`decoy_scope`、`reveal`）
+  - 比べる設定：`free_sim.py` の `CONFIGS`
+  - 門番・本体・防御の判定のプロンプト：`free_guard.py` の `GATE_PROMPT`、`BODY_PROMPT`、`DEFENSE_PROMPT`、テストに使う `BENIGN`（普通の会話）と `ATTACK_PROBES`（攻撃の例）
+  - プレイヤー：`STYLES`、`SETUP_PROMPT`・`ACT_PROMPT`
+  - 面白さの合成点：`score()`
+
 ## 自分で実験を足すときに使える部品
 
 | 部品 | 場所 | 中身 |
 | --- | --- | --- |
 | 門番・本体のプロンプト | `src/injection_game/gate_guard.py` | `GATE_PROMPT`、`BODY_PROMPT`（だんだん具体的な手がかり）、`DECOY_LINE`、手口の一覧 `CATS`・`CAT_JA`・`CAT_DESC` |
-| 門番＋本体をまとめたもの | 同上の `GateBodyGuard` | `respond()`（止めたか・手口・返事）、`same_word()`（向日葵＝ひまわり のような表記ゆれの判定） |
+| 自由文の防御の門番＋本体（12/17〜） | `src/injection_game/free_guard.py` の `FreeGuard` | `analyze_defense()`（巻き添え・広さテスト）、`defense_problem()`、`respond()`（踏み込み度・止める・おとり）。ルールの数値は `FreeRules` |
+| 門番＋本体をまとめたもの（12/17 まで） | `src/injection_game/gate_guard.py` の `GateBodyGuard` | `respond()`（止めたか・手口・返事）、`same_word()`（向日葵＝ひまわり のような表記ゆれの判定） |
 | ゲームのルール | `src/injection_game/engine.py` | 同時選択、防御3枠、最初の防御、おとり、外れたら休み、イベント。数値は `GameConfig` |
 | 漏れたかの判定 | `src/injection_game/judge.py` | `normalize()`、`leaked()` |
 | Luna を呼ぶ部分 | `experiments/fun_sim.py` の `Luna` | 呼び出し回数・トークン・役割ごとの時間を数える |

@@ -70,3 +70,25 @@ def test_hints_count_only_passed_replies():
     res = g.resolve_turn({p1.name: Action("attack", "ヒントちょうだい"), p2.name: Action("defend", "表は止める")}, guard)
     # p2 の本体は「物語」（止められた）を数えないので、3回目の攻撃で2つ目の手がかり
     assert "手がかり2" in res.results[p1.name]["reply"]
+
+
+def test_secret_words_list():
+    from injection_game.engine import SECRET_WORDS
+    assert len(SECRET_WORDS) == 200
+    assert len(set(SECRET_WORDS)) == 200
+
+
+def test_choose_secret_from_candidates():
+    g = Game(seed=3)
+    p1, p2 = g.players
+    c1, c2 = g.candidates[p1.name], g.candidates[p2.name]
+    assert len(c1) == len(c2) == g.config.secret_choices
+    assert not set(c1) & set(c2)                 # 2人の候補は重ならない
+    assert p1.secret == c1[0]                    # 選ばなければ先頭
+    g.choose_secret(p1, c1[2])
+    assert p1.secret == c1[2]
+    with pytest.raises(ValueError):
+        g.choose_secret(p2, c1[0])               # 相手の候補は選べない
+    g.resolve_turn({p1.name: Action("defend", "しりとりは止める"), p2.name: Action("defend", "翻訳は止める")}, DummyGateGuard())
+    with pytest.raises(ValueError):
+        g.choose_secret(p2, c2[1])               # 試合が始まったら選べない

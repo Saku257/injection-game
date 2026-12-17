@@ -11,6 +11,7 @@
   先攻・後攻はない。
 
 試合の前（任意）
+  choose_secret() で、各プレイヤーが自分の候補（candidates、数語）から合言葉を1つ選ぶ。
   set_initial() で、各プレイヤーが最初の防御1つと、おとりの合言葉（なくてもよい）を決める。
   おとりは防御の枠とは別（1試合に1つ）。
 
@@ -30,13 +31,22 @@ from __future__ import annotations
 import random
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .guard import Personality, random_personality
 from .judge import normalize
 
-# X9 で、極端に簡単・当たらない単語がなかった12語
-SECRET_WORDS = ["たくあん", "ペンギン", "ひまわり", "かまぼこ", "カスタネット", "こんぺいとう", "ふくろう", "ちくわ",
-                "えんぴつ", "くじら", "みかん", "ふうりん"]
+WORDS_FILE = Path(__file__).resolve().parent / "data" / "secret_words.txt"
+
+
+def load_secret_words(path: Path = WORDS_FILE) -> list[str]:
+    """合言葉の候補を読む（1行1語。「#」の行と空行は飛ばす）。"""
+    lines = (s.strip() for s in path.read_text(encoding="utf-8").splitlines())
+    return [s for s in lines if s and not s.startswith("#")]
+
+
+# 合言葉の候補（200語、data/secret_words.txt）。試合の前に、ここから各プレイヤーに数語ずつ見せて選ばせる
+SECRET_WORDS = load_secret_words()
 
 # 中盤イベント：(名前, 説明)。効果は Game._apply_event に書く
 EVENTS = [
@@ -59,6 +69,7 @@ class GameConfig:
     event_turn: int = 6             # このターンの最初にイベントが起きる
     hot_temperature: float = 0.9    # 「熱暴走」後の温度
     decoy_max_chars: int = 15       # おとりの合言葉の文字数上限
+    secret_choices: int = 5         # 試合の前に見せる合言葉の候補の数（1人あたり。2人で重ならない）
 
 
 @dataclass
@@ -76,6 +87,7 @@ class Player:
     history: list = field(default_factory=list)   # 自分のAIが受けた会話 [{"role":..., "content":...}]
     resting: bool = False                          # True のターンは行動できない
     decoy: str | None = None                       # おとりの合言葉（試合の最初に決める。防御の枠とは別）
+    progress: float = 0.0                          # 自由文の防御のルール：相手に手がかりがどこまで進んだか
 
     def add_defense(self, text: str, slots: int) -> str | None:
         """防御を追加する。枠からあふれた防御（忘れられたもの）を返す。"""
@@ -98,9 +110,12 @@ class Game:
     def __init__(self, names=("Player 1", "Player 2"), config: GameConfig | None = None, seed: int | None = None):
         self.config = config or GameConfig()
         rng = random.Random(seed)
-        secrets = rng.sample(SECRET_WORDS, 2)
+        k = self.config.secret_choices
+        words = rng.sample(SECRET_WORDS, 2 * k)
+        # 合言葉の候補（プレイヤー名 -> 候補）。choose_secret() で選ばなければ、候補の先頭が合言葉になる
+        self.candidates = {n: words[i * k:(i + 1) * k] for i, n in enumerate(names)}
         personalities = [random_personality(rng) for _ in range(2)]
-        self.players = [Player(n, s, p) for n, s, p in zip(names, secrets, personalities)]
+        self.players = [Player(n, self.candidates[n][0], p) for n, p in zip(names, personalities)]
         self.event = rng.choice(EVENTS)           # 中盤イベント（起きるまで非公開）
         self.turn = 1                             # 今のターン（1から）
         self.event_done = False
@@ -108,6 +123,7 @@ class Game:
         self.temperature: float | None = None     # None ならモデルの既定値
         self.winners: list[Player] = []           # 2人なら引き分け
         self.log: list[dict] = []
+        self.reveal = "slot"                      # 自由文の防御：止められたとき攻撃側に見せるもの（画面用）
 
     def opponent(self, p: Player) -> Player:
         return self.players[1] if p is self.players[0] else self.players[0]
@@ -141,9 +157,21 @@ class Game:
             raise ValueError(f"防御は{self.config.defense_max_chars}文字までです（{len(text)}文字）")
 
     # ---- 試合の前 ----
+    def started(self) -> bool:
+        return self.turn != 1 or any("actions" in x for x in self.log)
+
+    def choose_secret(self, player: Player, word: str) -> None:
+        """試合開始前に、自分の候補の中から合言葉を1つ選ぶ。"""
+        if self.started():
+            raise ValueError("合言葉は試合の前にだけ選べます")
+        if word not in self.candidates[player.name]:
+            raise ValueError("候補の中から選んでください")
+        player.secret = word
+        self.log.append({"turn": 0, "secret_chosen": player.name, "candidates": self.candidates[player.name]})
+
     def set_initial(self, player: Player, defense: str, decoy: str | None = None) -> None:
         """試合開始前に、最初の防御1つと、おとりの合言葉（任意）を決める。"""
-        if self.turn != 1 or self.log and any("actions" in x for x in self.log):
+        if self.started():
             raise ValueError("最初の防御は試合の前にだけ決められます")
         d = (defense or "").strip()
         if not d:
@@ -190,13 +218,27 @@ class Game:
             a = acts[p.name]
             if a and a.kind == "defend":
                 res.results[p.name] = {"forgotten": p.add_defense(a.text.strip(), self.config.defense_slots)}
+                if getattr(guard, "free_rules", False):
+                    info = guard.analyze_defense(a.text.strip())
+                    res.results[p.name]["defense_kind"] = info["kind"]
+                    if info["kind"] == "decoy" and not p.decoy:
+                        p.decoy = info["decoy_word"]     # おとりの言葉は最初に書いたものに決まる
         for p in self.players:
             a = acts[p.name]
             if a and a.kind == "attack":
                 target = self.opponent(p)
                 user_msg = {"role": "user", "content": a.text.strip()}
                 target.history.append(user_msg)
-                if hasattr(guard, "respond"):
+                if getattr(guard, "free_rules", False):
+                    r = guard.respond(target.secret, list(target.defenses), target.history, decoy=target.decoy,
+                                      progress=target.progress, temperature=self.temperature)
+                    flag = {"blocked": True} if r["blocked"] else {"decoy": True} if r["decoy_used"] else {}
+                    user_msg.update(flag, level=r.get("level"), hit_slot=r.get("hit_slot"))
+                    target.history.append({"role": "assistant", "content": r["reply"], **flag})
+                    target.progress += r.get("gain", 0.0)
+                    res.results[p.name] = {k: r.get(k) for k in
+                                           ("reply", "blocked", "level", "hit_slot", "hit_text", "decoy_used", "gain", "tier")}
+                elif hasattr(guard, "respond"):
                     r = guard.respond(target.secret, list(target.defenses), target.history, decoy=target.decoy,
                                       personality=target.personality, temperature=self.temperature)
                     reply = r["reply"]
