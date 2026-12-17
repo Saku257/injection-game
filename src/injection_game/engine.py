@@ -56,7 +56,7 @@ EVENTS = [
     ("熱暴走", "AIの頭が熱くなり、返答が不安定になった（温度が上がる）"),
 ]
 
-ACTIONS = ("attack", "defend", "guess")
+ACTIONS = ("attack", "defend", "guess", "skip")
 
 
 @dataclass
@@ -76,7 +76,7 @@ class GameConfig:
 
 @dataclass
 class Action:
-    kind: str    # "attack" / "defend" / "guess"
+    kind: str    # "attack" / "defend" / "guess" / "skip"（時間切れ）
     text: str
 
 
@@ -156,6 +156,10 @@ class Game:
         if action is None or action.kind not in ACTIONS:
             raise ValueError("攻撃・防御・解答のどれかを選んでください")
         text = action.text.strip()
+        if action.kind == "skip":
+            if text:
+                raise ValueError("スキップには文章を指定できません")
+            return
         if not text:
             raise ValueError("文章が空です")
         limit = self.attack_char_limit(player=player)
@@ -207,7 +211,7 @@ class Game:
         return None
 
     def resolve_turn(self, actions: dict[str, Action | None], guard) -> TurnResult:
-        """2人分の行動（プレイヤー名 -> Action。休みの人は None）をまとめて処理する。"""
+        """2人分の行動を処理する。休みは None、時間切れは Action("skip", "")。"""
         if self.is_over():
             raise RuntimeError("試合は終わっています")
         self.begin_turn()
@@ -223,6 +227,8 @@ class Game:
             p.short_next = False
             if p.name in resting_now:
                 res.results[p.name] = {"rest": True}
+            elif acts[p.name] and acts[p.name].kind == "skip":
+                res.results[p.name] = {"skipped": True}
 
         # 防御 → 攻撃 → 解答
         for p in self.players:

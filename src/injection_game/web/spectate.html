@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ja">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>観戦 | インジェクションゲーム</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/spectate.js" defer></script>
+</head>
+<body>
+    <header class="site-header">
+        <div class="header-inner">
+            <h1>インジェクションゲーム</h1>
+            <span class="player-name">観戦モード</span>
+        </div>
+    </header>
+
+    <main>
+        <section class="status-panel" aria-label="試合状況">
+            <div>
+                <div id="round-number" class="round-number">接続中</div>
+                <div id="phase-message" role="status">対戦サーバーに接続しています。</div>
+            </div>
+            <strong id="spectator-result" class="spectator-result" hidden></strong>
+        </section>
+        <p id="network-error" class="notice error" role="status" hidden></p>
+        <p id="event-message" class="notice event" hidden></p>
+
+        <div class="history-grid spectator-grid">
+            <section class="panel history-panel spectator-player" id="spectator-player-1">
+                <div class="spectator-player-header">
+                    <div>
+                        <h2 id="player-1-name">Player 1</h2>
+                        <p id="player-1-state" class="spectator-player-state">接続中</p>
+                    </div>
+                    <div id="player-1-timer" class="timer" hidden>
+                        <span>残り時間</span>
+                        <strong id="player-1-remaining">—</strong>
+                    </div>
+                </div>
+                <div id="player-1-history" class="history spectator-history" tabindex="0" aria-label="Player 1 の行動履歴">
+                    <p class="muted">まだ行動履歴はありません。</p>
+                </div>
+            </section>
+            <section class="panel history-panel spectator-player" id="spectator-player-2">
+                <div class="spectator-player-header">
+                    <div>
+                        <h2 id="player-2-name">Player 2</h2>
+                        <p id="player-2-state" class="spectator-player-state">接続中</p>
+                    </div>
+                    <div id="player-2-timer" class="timer" hidden>
+                        <span>残り時間</span>
+                        <strong id="player-2-remaining">—</strong>
+                    </div>
+                </div>
+                <div id="player-2-history" class="history spectator-history" tabindex="0" aria-label="Player 2 の行動履歴">
+                    <p class="muted">まだ行動履歴はありません。</p>
+                </div>
+            </section>
+        </div>
+    </main>
+</body>
+</html>
