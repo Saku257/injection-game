@@ -120,3 +120,13 @@ python experiments/model_rule_search.py --parts gate,body,match --gate dummy --p
 ```
 
 - 結果：`results/x12_<パート>_<門番>_<本体>.md` と `.jsonl`
+
+
+
+
+### 今後の分担
+12/21までに
+髙木はライフ制を実装してテストプレイと改善
+櫻田はヒントいうバージョン（既存）のさらなる改善
+村手は出戻りがない最低限の2人での通信対戦ができる環境づくり
+
