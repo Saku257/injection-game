@@ -37,7 +37,7 @@ def test_main_builds_one_guard_and_passes_it_to_the_web_app(monkeypatch, args, g
 
     constructor.assert_called_once_with(*constructor_args)
     build.assert_called_once_with(guard=constructor.return_value)
-    launch.assert_called_once_with(server_name="0.0.0.0", server_port=8765, share=False)
+    launch.assert_called_once_with(server_name="0.0.0.0", server_port=8765, share=True)
 
 
 def test_openai_reads_explicit_env_file_and_preserves_host_environment(monkeypatch, tmp_path):

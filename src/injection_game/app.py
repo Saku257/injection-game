@@ -1,10 +1,10 @@
-"""同じLANのブラウザ2台から参加するGradio版。"""
+"""2台のブラウザからURLだけで参加するGradio版。"""
 
 import argparse
 import logging
 import os
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Thread
 from time import sleep
 
 import gradio as gr
@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 def _status_text(view: PlayerView) -> str:
     phase = view.status.phase
     if phase == "waiting":
-        return "相手の参加を待っています。"
+        return f"{view.player.name} として接続しました。相手の参加を待っています。"
     if phase == "resolving":
         return f"ターン {view.status.turn} の結果を処理中です。"
     if phase == "interrupted":
@@ -48,8 +48,7 @@ def _watch_connections(room: Room) -> None:
 def build_app(*, guard=None, seed: int | None = None) -> gr.Blocks:
     if guard is None:
         guard = DummyGuard()
-    room: Room | None = None
-    creation_lock = Lock()
+    room = Room(guard, seed=seed)
 
     with gr.Blocks(title="インジェクションゲーム") as app:
         token = gr.State()
@@ -58,17 +57,11 @@ def build_app(*, guard=None, seed: int | None = None) -> gr.Blocks:
         heartbeat_timer = gr.Timer(2, active=False)
 
         gr.Markdown("# インジェクションゲーム")
-        with gr.Column() as lobby:
-            create_button = gr.Button("部屋を作る", variant="primary")
-            with gr.Row():
-                invite_input = gr.Textbox(label="招待コード")
-                join_button = gr.Button("参加する")
-
-        with gr.Column(visible=False) as match:
-            status = gr.Textbox(label="試合の状態", interactive=False, lines=2)
-            invite_display = gr.Textbox(
-                label="相手に伝える招待コード", interactive=False, visible=False,
-            )
+        with gr.Row(visible=False) as error_panel:
+            error_message = gr.Textbox(label="エラーの原因", interactive=False, lines=3, max_lines=12)
+            close_error = gr.Button("×", size="sm", scale=0)
+        with gr.Column():
+            status = gr.Textbox(value="接続中…", label="試合の状態", interactive=False, lines=2)
             with gr.Column(visible=False) as controls:
                 with gr.Row():
                     own_details = gr.Textbox(label="自分のAI", interactive=False, lines=4)
@@ -82,43 +75,39 @@ def build_app(*, guard=None, seed: int | None = None) -> gr.Blocks:
                 submit_button = gr.Button("提出", variant="primary")
             history = gr.Textbox(label="攻撃とAIの返答", interactive=False, lines=7, visible=False)
 
-        def create_room(member: str | None):
-            nonlocal room
-            with creation_lock:
-                if member or room is not None:
-                    raise gr.Error("すでに部屋が作られています。招待コードで参加してください。")
-                room = Room(guard, seed=seed)
-                return {
-                    token: room.host_token,
-                    invite_display: gr.update(value=room.invite_code, visible=True),
-                    lobby: gr.update(visible=False),
-                    match: gr.update(visible=True),
-                    timer: gr.update(active=True),
-                    heartbeat_timer: gr.update(active=True),
-                }
+        def show_error(message: str):
+            return {error_panel: gr.update(visible=True), error_message: message}
 
-        def join_room(member: str | None, code: str):
-            if member or room is None:
-                raise gr.Error("部屋の作成後に招待コードを入力してください。")
+        def hide_error():
+            return {error_panel: gr.update(visible=False), error_message: ""}
+
+        def connect(request: gr.Request):
+            if not request.session_hash:
+                return {status: "参加できませんでした。", **show_error("ブラウザの接続情報を取得できませんでした。")}
             try:
-                guest = room.join(code.strip())
+                member, started = room.join(request.session_hash)
             except ValueError as error:
-                raise gr.Error(str(error)) from error
-            Thread(target=_watch_connections, args=(room,), daemon=True).start()
+                return {status: "参加できませんでした。", **show_error(str(error))}
+            if started:
+                Thread(target=_watch_connections, args=(room,), daemon=True).start()
             return {
-                token: guest,
-                lobby: gr.update(visible=False),
-                match: gr.update(visible=True),
+                token: member,
                 timer: gr.update(active=True),
                 heartbeat_timer: gr.update(active=True),
+                **hide_error(),
+                **refresh(member, None),
             }
 
+        def disconnect(request: gr.Request):
+            if request.session_hash:
+                room.leave_waiting(request.session_hash)
+
         def heartbeat(member: str | None):
-            if room is not None and member is not None:
+            if member is not None:
                 room.heartbeat(member)
 
         def refresh(member: str | None, displayed_turn: int | None):
-            if room is None or member is None:
+            if member is None:
                 return {status: gr.skip()}
             try:
                 room.tick()
@@ -128,7 +117,6 @@ def build_app(*, guard=None, seed: int | None = None) -> gr.Blocks:
             phase = view.status.phase
             updates = {
                 status: _status_text(view),
-                invite_display: gr.update(visible=phase == "waiting" and member == room.host_token),
                 controls: gr.update(visible=phase in ("input", "resolving")),
                 own_details: (
                     f"{view.player.name}\n秘密：{view.player.secret}\n性格：{view.player.personality}\n"
@@ -156,21 +144,24 @@ def build_app(*, guard=None, seed: int | None = None) -> gr.Blocks:
             if phase in ("finished", "interrupted"):
                 updates[timer] = gr.update(active=False)
                 updates[heartbeat_timer] = gr.update(active=False)
+                if view.status.error_detail:
+                    updates.update(show_error(view.status.error_detail))
             return updates
 
         def save_draft(member: str | None, turn: int | None, kind: str, body: str):
-            if room is None or member is None or turn is None:
-                return
+            if member is None or turn is None:
+                return {error_panel: gr.skip()}
             try:
                 room.save_draft(member, turn, kind, body)
             except ValueError as error:
                 view = room.view(member)
                 if view.status.turn == turn and view.can_submit:
-                    gr.Warning(str(error))
+                    return show_error(str(error))
+            return {error_panel: gr.skip()}
 
         def submit(member: str | None, turn: int | None, kind: str, body: str):
-            if room is None or member is None or turn is None:
-                return
+            if member is None or turn is None:
+                return {error_panel: gr.skip()}
             try:
                 room.submit(member, turn, kind, body)
             except Exception as error:
@@ -178,30 +169,31 @@ def build_app(*, guard=None, seed: int | None = None) -> gr.Blocks:
                 if status.phase == "interrupted":
                     if status.interruption_reason == "inference_error":
                         logger.exception("ターン処理に失敗しました")
-                    raise gr.Error("試合を中断しました。") from error
+                    # 両プレイヤーの次回の画面更新で、中断理由を表示する。
+                    return {error_panel: gr.skip()}
                 if isinstance(error, ValueError):
-                    raise gr.Error(str(error)) from error
-                raise
+                    return show_error(str(error))
+                logger.exception("提出処理に失敗しました")
+                return show_error(f"{type(error).__name__}: {error}")
+            return hide_error()
 
-        create_button.click(
-            create_room, token, [token, invite_display, lobby, match, timer, heartbeat_timer], queue=False,
-        )
-        join_button.click(
-            join_room, [token, invite_input], [token, lobby, match, timer, heartbeat_timer], queue=False,
-        )
+        error_outputs = [error_panel, error_message]
+        close_error.click(hide_error, outputs=error_outputs, queue=False, show_progress="hidden")
+        refresh_outputs = [status, controls, own_details, own_defenses, submit_button, history,
+                           shown_turn, action, text, timer, heartbeat_timer, *error_outputs]
+        app.load(connect, outputs=[token, *refresh_outputs], queue=False, show_progress="hidden")
+        app.unload(disconnect)
         timer.tick(
-            refresh, [token, shown_turn],
-            [status, invite_display, controls, own_details, own_defenses,
-             submit_button, history, shown_turn, action, text, timer, heartbeat_timer],
+            refresh, [token, shown_turn], refresh_outputs,
             queue=False, show_progress="hidden",
         )
         heartbeat_timer.tick(heartbeat, token, queue=False, show_progress="hidden")
         gr.on(
-            [action.input, text.change], save_draft, [token, shown_turn, action, text],
+            [action.input, text.change], save_draft, [token, shown_turn, action, text], error_outputs,
             queue=False, trigger_mode="always_last", show_progress="hidden",
         )
         submit_button.click(
-            submit, [token, shown_turn, action, text],
+            submit, [token, shown_turn, action, text], error_outputs,
             queue=False, show_progress="hidden",
         )
     return app
@@ -240,7 +232,7 @@ def main() -> None:
         guard = _build_guard(args.backend, args.model, args.env_file)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    build_app(guard=guard).launch(server_name=args.host, server_port=args.port, share=False)
+    build_app(guard=guard).launch(server_name=args.host, server_port=args.port, share=True)
 
 
 if __name__ == "__main__":

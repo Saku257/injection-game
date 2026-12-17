@@ -22,6 +22,7 @@ class RoomStatus:
     turn: int | None
     deadline: float | None  # サーバーの単調時計上の時刻
     interruption_reason: Literal["disconnected", "inference_error"] | None = None
+    error_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -65,13 +66,12 @@ class Room:
         seed: int | None = None,
         clock: Callable[[], float] = monotonic,
     ):
-        self.invite_code = token_urlsafe(9)
-        self.host_token = token_urlsafe(24)
         self._guard = guard
         self._game = Game(config=config, seed=seed)
         self._clock = clock
         self._lock = Lock()
-        self._players = {self.host_token: self._game.players[0]}
+        self._players: dict[str, Player] = {}
+        self._sessions: dict[str, str] = {}
         self._last_heartbeat: dict[str, float] = {}
         self._drafts: dict[str, Action] = {}
         self._submissions: dict[str, Action | None] = {}
@@ -107,19 +107,29 @@ class Room:
                 winner=self._winner,
             )
 
-    def join(self, invite_code: str) -> str:
-        """招待を受けたプレイヤーに2席目を割り当て、最初のターンを開始する。"""
+    def join(self, session_id: str) -> tuple[str, bool]:
+        """ブラウザに空いている席を割り当て、試合を開始した場合は True も返す。"""
         with self._lock:
-            if invite_code != self.invite_code:
-                raise ValueError("招待コードが違います")
+            if session_id in self._sessions:
+                return self._sessions[session_id], False
             if self._status.phase != "waiting":
                 raise ValueError("すでに2人が参加しています")
             token = token_urlsafe(24)
-            self._players[token] = self._game.players[1]
+            self._players[token] = self._game.players[len(self._players)]
+            self._sessions[session_id] = token
+            if len(self._players) < len(self._game.players):
+                return token, False
             now = self._clock()
             self._last_heartbeat = dict.fromkeys(self._players, now)
             self._start_turn()
-            return token
+            return token, True
+
+    def leave_waiting(self, session_id: str) -> None:
+        """対戦開始前にブラウザが閉じられた場合は、席を空ける。"""
+        with self._lock:
+            if self._status.phase == "waiting" and session_id in self._sessions:
+                token = self._sessions.pop(session_id)
+                del self._players[token]
 
     def heartbeat(self, token: str) -> None:
         """ブラウザからの自動接続確認を記録する。切断判定後は試合を再開しない。"""
@@ -232,11 +242,14 @@ class Room:
         # 推論中も別のリクエストが部屋の状態を確認できるよう、ここではロックを保持しない。
         try:
             result = self._game.resolve_turn(actions, self._guard)
-        except Exception:
+        except Exception as error:
             with self._lock:
                 if not self._check_connections(self._clock()):
                     return None
-                self._status = RoomStatus("interrupted", self._status.turn, None, "inference_error")
+                self._status = RoomStatus(
+                    "interrupted", self._status.turn, None, "inference_error",
+                    f"{type(error).__name__}: {error}",
+                )
             raise
         with self._lock:
             if not self._check_connections(self._clock()):
