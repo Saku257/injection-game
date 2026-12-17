@@ -33,7 +33,11 @@ injection-game/
 │   │   └── traits/        性格の材料（口調・弱点/強点。試合ごとに別々にランダム）
 │   ├── judge.py           秘密が漏れたかの判定
 │   ├── cli.py             端末で遊ぶ最小版（動作確認用）
-│   └── app.py             Web UI（Gradio、これから作る）
+│   ├── app.py             Webサーバー（FastAPI）
+│   ├── room.py            2人の対戦進行・時間管理
+│   ├── views.py           対戦者・観戦者向けのデータ
+│   ├── share.py           Cloudflare Tunnelによる外部公開
+│   └── web/               対戦・観戦ページ（HTML/CSS/JavaScript）
 ├── tests/                 テスト
 ├── experiments/           モデルの漏れやすさ実験など
 └── logs/                  対戦ログ（git には入れない）
@@ -55,6 +59,57 @@ Llama など利用申請が必要なモデルを使う場合は、Hugging Face �
 API（UTokyo Azure）を使う場合は `.env.example` を `.env` にコピーしてキーを書く。**`.env` は絶対にコミットしない**（`.gitignore` 済み）。
 
 ## 動かしてみる
+
+### ブラウザで対戦・観戦する
+
+まずダミーモデルでローカル動作を確認する。
+
+```bash
+python -m injection_game.app --backend dummy-free
+```
+
+独立した2つのブラウザセッション（別のブラウザやシークレットウィンドウなど）で `http://127.0.0.1:8000/` にアクセスすると対戦できる。観戦ページは `http://127.0.0.1:8000/spectate`。
+
+### 別端末との対戦（外部公開）
+
+ホスト側だけで [cloudflared](https://developers.cloudflare.com/tunnel/downloads/) をインストールし、コマンドとして実行できるようにする。Linux（x86-64）で上記の仮想環境を作成済みなら、以下の方法でも導入できる。
+
+```bash
+curl -fL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o .venv/bin/cloudflared
+chmod +x .venv/bin/cloudflared
+```
+
+仮想環境を有効にして、以下のコマンドでサーバーと [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) を起動する（Cloudflareアカウントは不要）。
+
+```bash
+python -m injection_game.share --backend dummy-free
+```
+
+Lunaを使う場合は、ホスト側の `.env` にAPIの設定を書いてから起動する。
+
+```bash
+python -m injection_game.share --backend luna --env-file .env
+```
+
+起動すると、次の3つのURLがターミナルに表示される。
+
+| 利用者 | URLの例 |
+| --- | --- |
+| ホスト | `http://127.0.0.1:8000/` |
+| クライアント | `https://example.trycloudflare.com/` |
+| 観戦者 | `https://example.trycloudflare.com/spectate` |
+
+ホストが自分のURLで参加してから、表示された公開URLを対戦相手・観戦者に共有する。クライアントと観戦者はブラウザだけで参加できる。Quick TunnelのURLは公開された一時的なURLなので、参加者にのみ共有する。`Ctrl+C` でサーバーとTunnelの両方を停止できる。公開URLは起動ごとに変わる。ポート8000が使用中なら `--port 8001` のように指定する。
+
+URLが発行されてすぐに開けない場合は、Tunnelを起動したまま少し待って再度アクセスする。2026年12月17日の動作確認ではDNSの反映に時間がかかることがあった（[Cloudflareの報告Issue](https://github.com/cloudflare/cloudflared/issues/1835)）。
+
+### Web版の対戦ログ
+
+Web版の対戦ログはホスト側の `logs/match_web_*.json` に保存される。CLI版と共通のJSON形式で、試合準備・各ラウンドの結果・勝敗・終了理由を記録する。Lunaを使った場合はモデル名とAPI使用量（呼び出し回数・トークン数・処理時間）も記録する。
+
+`Ctrl+C` で終了すると途中終了のログも保存される。ログには合言葉や防御の内容が含まれるため、対戦中に観戦者へ共有しない。ログが不要な場合は `--no-log` を指定する（`app`・`share` 共通）。
+
+### CLIで対戦する
 
 テストプレイ版（門番＋本体、GPT-6 Luna）。`.env` に Luna の URL とキーを書いてから：
 

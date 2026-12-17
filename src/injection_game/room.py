@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -12,10 +13,12 @@ from time import monotonic
 
 from .engine import Action, Game, GameConfig, Player, TurnResult
 from .free_guard import split_defense
+from .match_log import MatchLog
 from .views import PublicRound, SpectatorPlayer, SpectatorView, public_round
 
 TURN_SECONDS = 60
 DEFENSE_EXTENSION_SECONDS = 20
+logger = logging.getLogger(__name__)
 
 
 class RoomInputError(ValueError):
@@ -93,9 +96,11 @@ class PlayerView:
 
 class Room:
     def __init__(self, guard, *, config: GameConfig | None = None, seed: int | None = None,
-                 clock: Callable[[], float] = monotonic):
+                 clock: Callable[[], float] = monotonic, match_log: MatchLog | None = None):
         self._guard = guard
         self._clock = clock
+        self._match_log = match_log
+        self._log_finalized = False
         if config is None:
             config = (GameConfig(defense_max_chars=40, short_after_wrong_guess=True)
                       if getattr(guard, "free_rules", False) else GameConfig())
@@ -129,6 +134,7 @@ class Room:
             self._players[token] = self._game.players[len(self._players)]
             if len(self._players) == 2:
                 self._status = RoomStatus("preparing")
+            self._save_log()
             return token
 
     def view(self, token: str) -> PlayerView:
@@ -207,6 +213,7 @@ class Room:
             self._cache_details()
             if len(self._ready) == 2:
                 self._start_turn()
+            self._save_log()
 
     def submit(self, token: str, turn: int, kind: str, text: str) -> None:
         """行動を確定する。2人分揃った場合だけ結果処理を実行する。"""
@@ -337,6 +344,7 @@ class Room:
             except BaseException:
                 with self._lock:
                     self._status = RoomStatus("interrupted", self._status.turn, self._status.event)
+                    self._save_log(end="error")
                 raise
             with self._lock:
                 self._publish_result(actions, result)
@@ -344,12 +352,42 @@ class Room:
                     winner = self._game.winners[0].name if len(self._game.winners) == 1 else None
                     self._status = RoomStatus("finished", result.turn, result.event, winner)
                     self._cache_details()
+                    self._save_log(end="finished")
                     return
                 self._start_turn()
+                self._save_log()
                 if len(self._submissions) < 2:
                     return
                 # 両者が休みの場合は、提出を待たずに次のターンへ進む。
                 actions = self._claim_turn()
+
+    def _save_log(self, end: str | None = None) -> None:
+        if self._match_log is None or self._log_finalized:
+            return
+        try:
+            self._match_log.save(
+                self._game, self._guard, end=end,
+                extra_settings={"turn_seconds": TURN_SECONDS,
+                                "defense_extension_seconds": DEFENSE_EXTENSION_SECONDS},
+            )
+        except OSError:
+            logger.exception("対戦ログを保存できませんでした")
+
+    def finalize_log(self) -> None:
+        """サーバー終了時に、最後の確定済みのログを確定する。"""
+        with self._lock:
+            if self._match_log is None or self._log_finalized or not self._players:
+                return
+            try:
+                if self._status.phase == "resolving":
+                    self._match_log.finish_last_snapshot("quit")
+                else:
+                    end = {"finished": "finished", "interrupted": "error"}.get(self._status.phase, "quit")
+                    self._save_log(end=end)
+            except OSError:
+                logger.exception("対戦ログを保存できませんでした")
+            finally:
+                self._log_finalized = True
 
     def _publish_result(self, actions: dict[str, Action | None], result: TurnResult) -> None:
         ordered_actions = {player.name: actions[player.name] for player in self._game.players}
