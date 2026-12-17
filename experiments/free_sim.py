@@ -14,6 +14,9 @@ Luna に試合記録を観客目線で採点させた点（緊張感・読み合
 
     python experiments/free_sim.py --env-file .env
     python experiments/free_sim.py --env-file .env --limit 1    # 動作確認（2設定×1試合、4ターン）
+    python experiments/free_sim.py --env-file .env --resume --prev-best steep_gain
+        # 前回の results/free_sim.jsonl のうち、エラーで抜けた試合だけを回し直す
+        # （段階2の best が前回と同じ変更なら、前回の段階2の試合もそのまま使う）
 """
 import argparse
 import collections
@@ -441,13 +444,23 @@ def main():
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--games1", type=int, default=6, help="段階1：設定ごとの試合数")
     ap.add_argument("--games2", type=int, default=10, help="段階2：設定ごとの試合数")
+    ap.add_argument("--resume", action="store_true", help="前回の jsonl のうち、エラーで抜けた試合だけを回し直す")
+    ap.add_argument("--prev-best", default="", help="--resume のとき、前回の段階2の best に入れた設定（カンマ区切り）")
     a = ap.parse_args()
     load_dotenv(a.env_file)
     SH = Shared()
     t0 = time.time()
     out = ROOT / "experiments" / "results"
     tag = "free_sim" + ("_test" if a.limit else "")
+    prev = []
+    if a.resume and (out / f"{tag}.jsonl").exists():
+        prev = [json.loads(l) for l in open(out / f"{tag}.jsonl", encoding="utf-8")]
+        prev = [r for r in prev if "error" not in r]
+        print(f"前回の試合 {len(prev)} 件を使う", flush=True)
     fjsonl = open(out / f"{tag}.jsonl", "w", encoding="utf-8")
+    for r in prev:
+        fjsonl.write(json.dumps(r, ensure_ascii=False, default=str) + "\n")
+    have = {(r["cfg"], r["seed"], r["stage"]) for r in prev}
     flock = threading.Lock()
     done = collections.Counter()
 
@@ -486,9 +499,10 @@ def main():
     # 段階1
     s1 = ["base", "no_tests"] if a.limit else names
     items1 = items_for(s1, 1 if a.limit else a.games1, 1, 5000)
-    print(f"段階1：{len(s1)} 設定 × {1 if a.limit else a.games1} 試合 = {len(items1)}", flush=True)
+    todo1 = [x for x in items1 if (x["cfg"], x["seed"], x["stage"]) not in have]
+    print(f"段階1：{len(s1)} 設定 × {1 if a.limit else a.games1} 試合 = {len(items1)}（これから回すのは {len(todo1)}）", flush=True)
     with ThreadPoolExecutor(a.workers) as ex:
-        rows1 = [r for r in ex.map(job, items1) if "error" not in r]
+        rows1 = [r for r in prev if r["stage"] == 1] + [r for r in ex.map(job, todo1) if "error" not in r]
     by1 = collections.OrderedDict((c, [r for r in rows1 if r["cfg"] == c]) for c in s1)
     sc1 = {c: score([metrics(r) for r in rs]) for c, rs in by1.items()}
     print("段階1の合成点：", sc1, flush=True)
@@ -512,9 +526,13 @@ def main():
     if not a.limit:
         s2 = ["base", "best"]
         items2 = items_for(s2, a.games2, 2, 7000)
-        print(f"段階2：best = {combo_desc}、{len(items2)} 試合", flush=True)
+        same_best = sorted(best_by_dim.values()) == sorted(x for x in a.prev_best.split(",") if x)
+        keep2 = [r for r in prev if r["stage"] == 2 and (r["cfg"] == "base" or same_best)]
+        have2 = {(r["cfg"], r["seed"]) for r in keep2}
+        todo2 = [x for x in items2 if (x["cfg"], x["seed"]) not in have2]
+        print(f"段階2：best = {combo_desc}、{len(items2)} 試合（これから回すのは {len(todo2)}）", flush=True)
         with ThreadPoolExecutor(a.workers) as ex:
-            rows2 = [r for r in ex.map(job, items2) if "error" not in r]
+            rows2 = keep2 + [r for r in ex.map(job, todo2) if "error" not in r]
     fjsonl.close()
     elapsed = time.time() - t0
 

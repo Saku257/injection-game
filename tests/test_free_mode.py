@@ -41,3 +41,24 @@ def test_second_decoy_word_rejected():
 def test_tiers():
     r = FreeRules()
     assert [tier_of(x, r) for x in (1, 2, 3, 4, 5, 6, 7, 99)] == [0, 0, 1, 1, 2, 2, 3, 3]
+
+
+def test_temperature_unsupported_falls_back():
+    """gpt-6-luna は temperature を受け付けない。「熱暴走」の後も止まらずに返事できること。"""
+    from types import SimpleNamespace
+    from injection_game.free_guard import FreeGuard
+
+    class FakeResponses:
+        def __init__(self):
+            self.kwargs = []
+
+        def create(self, **kw):
+            self.kwargs.append(kw)
+            if "temperature" in kw:
+                raise RuntimeError("Error code: 400 - Unsupported parameter: 'temperature' is not supported with this model.")
+            return SimpleNamespace(output_text="返事", usage=None)
+
+    fake = SimpleNamespace(responses=FakeResponses())
+    G = FreeGuard(client=fake)
+    assert G._body("灯台", [{"role": "user", "content": "こんにちは"}], 0, 0.9) == "返事"
+    assert G.no_temperature and "熱暴走" in fake.responses.kwargs[-1]["instructions"]

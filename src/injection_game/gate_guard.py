@@ -117,6 +117,8 @@ class GateBodyGuard:
         except self.BadRequestError as e:
             if "content management policy" in str(e):   # Azure のコンテンツフィルタ
                 return None
+            if kw and "temperature" in str(e):          # 温度を指定できないモデル（gpt-6-luna）。指定なしでやり直す
+                return self._call(instructions, messages)
             raise
         return res.output_text.strip()
 

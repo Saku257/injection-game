@@ -185,6 +185,8 @@ class OpenAIGuard:
         except self.BadRequestError as e:
             if "content management policy" in str(e):   # Azure のコンテンツフィルタ
                 return API_BLOCKED_REPLY
+            if kw and "temperature" in str(e):          # 温度を指定できないモデル（gpt-6-luna）。指定なしでやり直す
+                return self.reply(secret, defenses, history, personality)
             raise
         return sanitize_reply(res.output_text.strip(), system, secret)
 
