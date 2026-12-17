@@ -60,17 +60,52 @@ API（UTokyo Azure）を使う場合は `.env.example` を `.env` にコピー�
 
 ## 動かしてみる
 
-### ブラウザで対戦・観戦する
+今のコードでは，IP直打ちで他の端末からアクセスすることも，ホストが公開URL(Cloudflare Tunnelを用いて作成)を作成してそこからアクセスすることもできる．どちらでも挙動に違いはないが，公開URLは確立までに時間がかかるので，IP直打ちで構わない場合はそっちのほうがいいかも．
 
-まずダミーモデルでローカル動作を確認する。
+実行コマンドは基本的に以下の形．
 
 ```bash
-python -m injection_game.app --backend dummy-free
+python -m injection_game.< 1 > --backend < 2 > < 3 >
 ```
 
-独立した2つのブラウザセッション（別のブラウザやシークレットウィンドウなど）で `http://127.0.0.1:8000/` にアクセスすると対戦できる。観戦ページは `http://127.0.0.1:8000/spectate`。
+1. IP直打ちなら`app`，公開URLを使うなら`share`
+2. lunaを使うなら`luna --env-file .env`，ダミーを使うなら`dummy-free`
+3. IP直打ちかつ複数端末を使うなら`-- host 0.0.0.0`，それ以外は何も書かない．
 
-### 別端末との対戦（外部公開）
+ポート8000が使用中なら `--port 8001` のように指定する。終了時はCtrl+C．
+
+以下で詳しく見ていく．すべてlunaを使用する場合を考える．
+
+### IP直打ちで良い場合
+
+```bash
+python -m injection_game.app --backend luna --env-file .env --host 0.0.0.0
+```
+
+その後，各ユーザーは以下にアクセスする．
+
+| 利用者 | URLの例 |
+| --- | --- |
+| ホスト | `http://localhost:8000/`(IPをきちんと打っても良い) |
+| クライアント | `http://<host ip>:8000/` |
+| 観戦者 | `http://<host ip>:8000/spectate` |
+
+### 同じ端末内で確認する場合
+
+```bash
+python -m injection_game.app --backend luna --env-file .env
+```
+
+その後，通常ウィンドウとシークレットウィンドウなど、独立したブラウザセッションで以下にアクセスする。
+
+| 利用者 | URLの例 |
+| --- | --- |
+| ホスト | `http://127.0.0.1:8000/` |
+| クライアント | `http://127.0.0.1:8000/` |
+| 観戦者 | `http://127.0.0.1:8000/spectate` |
+
+
+### 公開URLを用いる場合
 
 ホスト側だけで [cloudflared](https://developers.cloudflare.com/tunnel/downloads/) をインストールし、コマンドとして実行できるようにする。Linux（x86-64）で上記の仮想環境を作成済みなら、以下の方法でも導入できる。
 
@@ -81,21 +116,16 @@ chmod +x .venv/bin/cloudflared
 
 仮想環境を有効にして、以下のコマンドでサーバーと [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) を起動する（Cloudflareアカウントは不要）。
 
-```bash
-python -m injection_game.share --backend dummy-free
-```
-
-Lunaを使う場合は、ホスト側の `.env` にAPIの設定を書いてから起動する。
 
 ```bash
 python -m injection_game.share --backend luna --env-file .env
 ```
 
-起動すると、次の3つのURLがターミナルに表示される。
+その後，各ユーザーは以下にアクセスする．
 
 | 利用者 | URLの例 |
 | --- | --- |
-| ホスト | `http://127.0.0.1:8000/` |
+| ホスト | `http://127.0.0.1:8000/`(クライアントと同じく公開URLでもよいが，通信速度が遅くなりうる) |
 | クライアント | `https://example.trycloudflare.com/` |
 | 観戦者 | `https://example.trycloudflare.com/spectate` |
 
