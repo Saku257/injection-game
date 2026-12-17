@@ -31,7 +31,7 @@ injection-game/
 │   ├── room.py            2人用の部屋とターンの進行
 │   └── app.py             Web UI（Gradio）
 ├── tests/                 テスト
-├── notebooks/             ColabでGPU推論を確認するノートブック
+├── notebooks/             Colabでの2人対戦・GPU推論確認
 ├── experiments/           モデルの漏れやすさ実験など
 └── logs/                  対戦ログ（git には入れない）
 ```
@@ -87,9 +87,15 @@ python -m injection_game.app --host 0.0.0.0 --backend openai --model gpt-6-luna 
 
 Llama の重みをダウンロードするには、Hugging Face でモデルへのアクセスを取得し、実行する環境で `hf auth login` を行います。API 版は `AZURE_OPENAI_BASE_URL` と `AZURE_OPENAI_API_KEY` をホストの環境変数か `.env` に設定します。環境変数を設定済みなら `--env-file` は省略できます。
 
-### Colab で GPU 推論を確認する
+### Colab で2人対戦する・GPU 推論を確認する
 
-[colab_gpu.ipynb](notebooks/colab_gpu.ipynb) を Colab で開き、GPU ランタイムを選んで上から実行します。Web版と同じ `HFGuard` を使って、モデルが GPU に配置されたかと初回の応答時間を確認できます。作業ブランチを使う場合は、最初のセルの `branch` を変更してください。
+[colab_gpu.ipynb](notebooks/colab_gpu.ipynb) を Colab で開きます。Private リポジトリへのアクセスに使う `GITHUB_TOKEN` を Colab のシークレットに登録し、ノートブックからのアクセスを許可してください。
+
+1. 最初のセルの `backend` を選択します。既定の `dummy` は CPU ランタイムで利用でき、モデルのダウンロードも不要です。`hf` を選ぶ場合は GPU ランタイムに変更し、`model_id` を指定します。
+2. 上から順にすべてのセルを実行します。`hf` の場合は、従来通りモデルの配置先と初回の応答時間も確認できます。別のブランチを使う場合は、新しいランタイムで最初のセルの `branch` を変更してください。
+3. 最後のセルに表示される共有URLを両プレイヤーがブラウザで開けば、Web版と同じゲームが始まります。再戦する場合は最後のセルを再実行します。
+
+無料版 Colab では外部 Web UI を中心とした利用が制限されています。利用条件に合ったランタイムを使用してください。
 
 ### 端末で動かす
 
