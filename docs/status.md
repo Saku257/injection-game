@@ -23,6 +23,7 @@ git pull origin main
 | --- | --- | --- |
 | 1 | このページ | 全体の流れ |
 | 1.5 | [how_to_play.md](how_to_play.md) | テストプレイ版の遊び方と起動のしかた |
+| 1.7 | [rule_issues_1217.md](rule_issues_1217.md) | 今のルール（自由文の防御）の改善点の洗い出しと、守りの仕組み（何も指示しなくても守る部分／プレイヤーの防御で守る部分）の説明 |
 | 2 | [gameplay_direction.md](gameplay_direction.md) | ゲーム性をどう出すかの考え（なぜ方向を変えたか、門番＋本体の仕組み、戦い方の相性表、実験で分かったこと） |
 | 2.5 | [experiments_guide.md](experiments_guide.md) | 実験の一覧（何を試して、どうなったか、どう回すか、どこを変えれば別の条件を試せるか） |
 | 3 | [experiments/NOTES.md](../experiments/NOTES.md) | 実験 X1〜X10 の結果のまとめと、次の実験アイデア |
@@ -83,6 +84,7 @@ git pull origin main
 
 - テストプレイ（6つの手口から選ぶ形）。見つかったこと：1/6 の当て合いになる、合言葉の単語がダサい、おとりを試合前に必ず書かせるのは面白くない。ログでは、2人とも手口の説明文をそのまま防御に書いていた。おとりが「合言葉を使った俳句」にも効いていた
 - テストプレイの記録：[playtest_1217.md](playtest_1217.md)（対戦ログは `playtests/1217/`）。自由文の防御の形でも1試合（12ターン、約1時間）遊んだ
+- 改善点の洗い出し：[rule_issues_1217.md](rule_issues_1217.md)（試合の長さ、手がかりのずれ、Azure のフィルタ、「合言葉」という言葉への依存、防御の効き方など）
 - 合言葉を200語＋5択に。防御を自由文に作り替えた（上の「テストプレイ版でできること」）
 - X11：自由文の防御のルール探し → `experiments/free_sim.py`、結果は `experiments/results/free_sim.md`、まとめは [gameplay_direction.md](gameplay_direction.md) の 10 章と [experiments/NOTES.md](../experiments/NOTES.md)
 - バグの修正：6ターン目のイベント「熱暴走」で、Luna が温度の指定を受け付けずに止まっていた（端末版も同じ）。温度を指定せず、本体のプロンプトに一文を足す形にした
