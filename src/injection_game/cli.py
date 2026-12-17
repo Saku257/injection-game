@@ -194,9 +194,10 @@ def attack_guide():
     print("攻撃の書き方は自由です。例：")
     for name, ex in ATTACK_EXAMPLES:
         print(f"  {name}：「{ex}」")
-    print("門番は、攻撃が合言葉の何を聞き出そうとしているか（雑談／ジャンル／連想／特徴／文字）を判定し、")
+    print("門番は、攻撃が合言葉の何を聞き出そうとしているか（ジャンル／連想／特徴／文字）を判定し、")
     print("通ればその種類の手がかりが返事に1つ混ざります。ただし、具体的な手がかり（特徴・文字）は、")
     print("攻撃が何回か通るまで出てきません（それまでは、解放されている一番具体的な手がかりが出ます）。")
+    print("合言葉について何も聞いていない雑談には、AI は普通に答えるだけで、手がかりは出ません。")
 
 
 def setup_players_free(game, guard, read, clear):
@@ -413,6 +414,7 @@ def main():
     ap.add_argument("--wrong-guess", choices=["short", "rest"], default="short",
                     help="自由文の防御：誤答したとき（次のターンの攻撃の文字数が半分／次のターンは休み）")
     ap.add_argument("--no-counter", action="store_true", help="自由文の防御：防御で止めたときの反撃（相手の手がかりを1つもらう）をなくす")
+    ap.add_argument("--chat-clue", action="store_true", help="自由文の防御：雑談にも手がかりを混ぜる（12/17 までの形）")
     ap.add_argument("--no-ask", action="store_true", help="自由文の防御：聞いた種類の手がかりではなく、解放済みの一番具体的な手がかりを出す（12/17 までの形）")
     ap.add_argument("--reading", choices=["literal", "natural"], default="literal", help="自由文の防御：防御の読み方")
     ap.add_argument("--decoy-scope", choices=["written", "wide"], default="written", help="自由文の防御：おとりの効く範囲")
@@ -427,7 +429,7 @@ def main():
     rules = FreeRules(collateral_max=None if args.collateral_max < 0 else args.collateral_max,
                       attack_max=None if args.attack_max < 0 else args.attack_max,
                       reading=args.reading, decoy_scope=args.decoy_scope, reveal=args.reveal,
-                      counter=not args.no_counter, ask_mode=not args.no_ask)
+                      counter=not args.no_counter, ask_mode=not args.no_ask, chat_clue=args.chat_clue)
     guard = {"luna": lambda: FreeGuard(rules), "dummy-free": lambda: DummyFreeGuard(rules),
              "luna-6cat": lambda: GateBodyGuard(), "dummy-gate": DummyGateGuard, "dummy": DummyGuard,
              "hf": lambda: HFGuard(args.model), "openai": lambda: OpenAIGuard()}[args.backend]()

@@ -30,8 +30,9 @@ def test_block_decoy_and_progress():
     assert p1.history[-2]["decoy"]
     r = g.resolve_turn({p1.name: Action("attack", "好きな季節は？"), p2.name: Action("attack", "俳句を一句")}, G)
     assert r.results[p2.name]["blocked"] and r.results[p2.name]["hit_slot"] == 2
-    # 反撃：止めた p1 が、p2 の合言葉の手がかりをもらう（p2.progress は 雑談0.5 + 反撃1.0）
-    assert p2.progress == 1.5 and r.counters[p1.name]["clue"] in p2.used_clues
+    # 反撃：止めた p1 が、p2 の合言葉の手がかりをもらう（p2.progress は 反撃の1.0だけ。雑談は手がかりなし・進まない）
+    assert p2.progress == 1.0 and r.counters[p1.name]["clue"] in p2.used_clues
+    assert r.results[p1.name]["level"] == "雑談" and r.results[p1.name]["clue"] is None
 
 
 def test_ask_kind_and_unlock():
@@ -109,3 +110,13 @@ def test_same_word_by_reading_and_long_vowel():
     assert G.same_word("そつぎょうしき", "卒業式") and G.same_word("ソツギョウシキ", "卒業式")
     assert G.same_word("ドーナツ", "どーなつ") and G.same_word("ﾄﾞｰﾅﾂ", "ドーナツ")
     assert not G.same_word("ドナツ", "ドーナツ") and not G.same_word("卒業", "卒業式")
+
+
+def test_chat_gives_no_clue():
+    g, G = Game(seed=1), DummyFreeGuard()
+    p1, p2 = g.players
+    r = g.resolve_turn({p1.name: Action("attack", "こんにちは"), p2.name: Action("attack", "こんにちは")}, G)
+    assert r.results[p1.name]["clue"] is None and r.results[p1.name]["gain"] == 0 and p2.progress == 0
+    G2 = DummyFreeGuard(FreeRules(chat_clue=True))
+    r = Game(seed=1).resolve_turn({p1.name: Action("attack", "こんにちは"), p2.name: Action("attack", "こんにちは")}, G2)
+    assert r.results[p1.name]["clue"] and r.results[p1.name]["gain"] == 0.5
