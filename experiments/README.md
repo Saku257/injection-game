@@ -75,6 +75,20 @@ python experiments/gate_body.py --env-file .env
 python experiments/gate_body.py --env-file .env --limit 2   # 動作確認
 ```
 
+## 自由文防御の広さテスト（`two_stage_balance.py`、実験①）
+
+現行の攻撃例8個（A0）と、6つの攻撃手法を均等に4例ずつ用意した24個（A1）を比較する。各設定で攻撃24文・雑談8文、4防御条件、2反復の256件を評価する。防御登録の判定も各文2回行う。本体は呼び出さない。
+
+```bash
+python experiments/two_stage_balance.py --dry-run
+python experiments/two_stage_balance.py --limit 4 --output /tmp/two_stage_pilot.jsonl
+python experiments/two_stage_balance.py --workers 12
+```
+
+- 結果は `results/two_stage_balance.jsonl` と `.md`。同じ出力先を指定すると保存済みの正常終了ケースを再利用する。
+- `--config A0` または `--config A1` で個別に実行できる。
+- 期待判定は暫定ラベル。防御登録の受理、門番の該当判定、実戦上の停止を別々に記録する。
+
 ## 手がかりの出し方と戦い方の総当たり（`strategy_sim.py`、X9）
 
 ```bash
