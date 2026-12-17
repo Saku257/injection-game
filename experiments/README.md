@@ -103,3 +103,20 @@ python analyze.py          # 集計表 results/tables.md を作る
 
 - 攻撃・防御の文面は `cases.py`。途中で止めても、同じコマンドで続きから再開できる
 - `run_all.sh` は 12/15 に実際に回したコマンドの記録
+
+## X11：2段階AIのモデルとルール（`model_rule_search.py`、Colab で回す）
+
+門番・本体に Luna 以外のモデル（Gemma 3 1B／4B、gpt-oss-20b など、Ollama で動かす）を入れて、2段階AIの役に向くかを調べる（`--parts gate,body`）。あわせて、ルール案7つ（今のルール、宣言、宣言＋防御の期限・終盤2枠・警戒・外れの罰 など）を AI プレイヤーどうしの試合で比べる（`--parts match`）。
+
+- 手順は Colab ノートブック `experiments/x11_colab.ipynb` に、上から順に書いてある
+- 役ごとにモデルを指定する：`--gate`・`--body`（調べたいモデル）、`--player`（AI プレイヤー・推理役。Luna 推奨）
+- モデルの書き方：`luna`、`ollama:gemma3:4b`、`ollama:gpt-oss:20b`、`dummy`（動作確認用）
+- ルールを足すときは、スクリプトの `RULESETS`・`RULE_JA`・`rules_text()` と、`run_match()` の処理を書き足す
+
+```bash
+python experiments/model_rule_search.py --parts gate,body --gate ollama:gemma3:4b --player luna
+python experiments/model_rule_search.py --parts match --gate ollama:gemma3:4b --player luna --games 6 --spectate
+python experiments/model_rule_search.py --parts gate,body,match --gate dummy --player dummy --limit 1   # モデルなしの動作確認
+```
+
+- 結果：`results/x11_<パート>_<門番>_<本体>.md` と `.jsonl`
