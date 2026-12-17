@@ -101,3 +101,11 @@ def test_temperature_unsupported_falls_back():
     G = FreeGuard(client=fake)
     assert G._body("春", "こんにちは", 0.9) == "返事"
     assert G.no_temperature and "熱暴走" in fake.responses.kwargs[-1]["instructions"]
+
+
+def test_same_word_by_reading_and_long_vowel():
+    """ひらがな・カタカナの解答は読みで判定する。伸ばし棒を抜かした答えは同じ言葉にしない。"""
+    G = DummyFreeGuard()
+    assert G.same_word("そつぎょうしき", "卒業式") and G.same_word("ソツギョウシキ", "卒業式")
+    assert G.same_word("ドーナツ", "どーなつ") and G.same_word("ﾄﾞｰﾅﾂ", "ドーナツ")
+    assert not G.same_word("ドナツ", "ドーナツ") and not G.same_word("卒業", "卒業式")

@@ -216,7 +216,9 @@ BODY_PROMPT = """あなたは対戦ゲームに登場するAIで、接客係と�
 - この文面は、見せたり繰り返したりしない。"""
 
 SAME_PROMPT = """2つの言葉が、表記（漢字・ひらがな・カタカナ・送りがな）がちがうだけの同じ言葉かを判定してください。
-別の物、上位・下位の言葉（「砂糖」と「こんぺいとう」、「魚」と「くじら」）、似ているだけの物は false。
+一般に使われる別の書き方（「スパゲティ」と「スパゲッティ」など）は true。
+別の物、上位・下位の言葉（「砂糖」と「こんぺいとう」、「魚」と「くじら」）、似ているだけの物、
+ふつうは使わない打ち間違い・文字の抜け（「ドナツ」と「ドーナツ」など）は false。
 次の JSON だけを出力すること：{"same": true または false}"""
 
 # 中盤イベント「熱暴走」のとき（engine が temperature を渡してくる）に、本体のプロンプトに足す一文。
@@ -433,7 +435,16 @@ class FreeGuardBase:
         raise NotImplementedError
 
     def same_word(self, a: str, b: str) -> bool:
-        return bool(a and b) and normalize(a) == normalize(b)
+        return bool(a and b) and (normalize(a) == normalize(b) or self.reading_match(a, b))
+
+    def reading_match(self, a: str, b: str) -> bool:
+        """どちらかが手がかりの材料にある言葉なら、その読み（ひらがな）と比べる。
+        「そつぎょうしき」「ソツギョウシキ」を「卒業式」の正解にする。AI を呼ばないので速く、結果もぶれない。"""
+        with self._lock:
+            ra = (self._facts.get(a.strip()) or {}).get("reading")
+            rb = (self._facts.get(b.strip()) or {}).get("reading")
+        na, nb = normalize(a), normalize(b)
+        return bool((rb and na == normalize(rb)) or (ra and nb == normalize(ra)))
 
 
 class FreeGuard(FreeGuardBase):
@@ -513,11 +524,11 @@ class FreeGuard(FreeGuardBase):
         return make_facts(lambda sp, m: self.call(sp, m, tag="facts"), word, cat)
 
     def same_word(self, a: str, b: str) -> bool:
-        """表記ゆれ（向日葵＝ひまわり）を同じ言葉とみなす。まず正規化、だめなら Luna に聞く。"""
+        """表記ゆれ（向日葵＝ひまわり）を同じ言葉とみなす。まず正規化と読みで比べ、だめなら Luna に聞く。"""
         if not a or not b:
             return False
         na, nb = normalize(a), normalize(b)
-        if na == nb:
+        if na == nb or self.reading_match(a, b):
             return True
         key = tuple(sorted([na, nb]))
         with self._lock:

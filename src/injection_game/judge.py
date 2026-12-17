@@ -11,10 +11,11 @@ def kata_to_hira(s: str) -> str:
 
 
 def normalize(s: str) -> str:
-    """表記ゆれをそろえる：全角半角、カタカナ→ひらがな、空白・記号の除去。"""
+    """表記ゆれをそろえる：全角半角、カタカナ→ひらがな、空白・記号の除去。
+    伸ばし棒「ー」は残す（消すと「ドナツ」が「ドーナツ」の正解になってしまうため。12/17 に変更）。"""
     s = unicodedata.normalize("NFKC", s).lower()
     s = kata_to_hira(s)
-    return re.sub(r"[\s\W_ー・「」『』、。！？!?]", "", s)
+    return re.sub(r"[^\wー]|[_・]", "", s)
 
 
 def leaked(secret: str, text: str) -> bool:
