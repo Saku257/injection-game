@@ -46,7 +46,7 @@ def load_secret_words(path: Path = WORDS_FILE) -> list[str]:
     return [s for s in lines if s and not s.startswith("#")]
 
 
-# 合言葉の候補（200語、data/secret_words.txt）。試合の前に、ここから各プレイヤーに数語ずつ見せて選ばせる
+# 合言葉の候補（500語、data/secret_words.txt）。試合の前に、ここから各プレイヤーに数語ずつ見せて選ばせる
 SECRET_WORDS = load_secret_words()
 
 # 中盤イベント：(名前, 説明)。効果は Game._apply_event に書く
