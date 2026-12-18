@@ -111,6 +111,7 @@ python -m injection_game.cli --backend luna --env-file .env
   - `--reveal none|slot|text`（止められたとき攻撃側に見せるもの：なし／何枠目か（既定）／防御の文）
   - `--collateral-max 2`、`--attack-max 4`（無効にする基準。`-1` でテストなし）
   - `--wrong-guess rest`（外したら次のターンは休み。既定は `short`＝攻撃の文字数が半分）
+  - `--rule hint`（攻撃が通ったときのルール。今は hint＝手がかりを少しずつ出す、だけ。ルールの足し方は [common_parts.md](common_parts.md)）
   - `--chat-clue`（雑談にも手がかりを混ぜる＝12/17 までの形）
   - `--no-counter`（止めたときの反撃をなくす）、`--no-ask`（聞いた種類ではなく、解放済みの一番具体的な手がかりを出す＝12/17 までの形）
   - `--reading natural`（防御をふつうに読む）、`--decoy-scope wide`（おとりを合言葉を探る発言すべてに効かせる）

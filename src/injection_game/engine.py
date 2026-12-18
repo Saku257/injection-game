@@ -33,7 +33,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .free_guard import split_defense
+from .defense import split_defense
 from .guard import Personality, random_personality
 from .judge import normalize
 
@@ -92,6 +92,7 @@ class Player:
     progress: float = 0.0                          # 自由文の防御のルール：相手に手がかりがどこまで進んだか
     used_clues: list = field(default_factory=list)  # 自由文の防御のルール：この合言葉（とおとり）について出した手がかり
     short_next: bool = False                       # True のターンは攻撃の文字数が半分（誤答のあと）
+    rule_state: dict = field(default_factory=dict)  # 自由文の防御のルール：ルールが自由に使う状態（ライフの残りなど。rules.py）
 
     def add_defense(self, text: str, slots: int) -> str | None:
         """防御を追加する。枠からあふれた防御（忘れられたもの）を返す。"""
@@ -242,7 +243,8 @@ class Game:
                 target.history.append(user_msg)
                 if getattr(guard, "free_rules", False):
                     r = guard.respond(target.secret, list(target.defenses), target.history, decoy=target.decoy,
-                                      progress=target.progress, temperature=self.temperature, used=target.used_clues)
+                                      progress=target.progress, temperature=self.temperature, used=target.used_clues,
+                                      state=target.rule_state)
                     flag = {"blocked": True} if r["blocked"] else {"decoy": True} if r["decoy_used"] else {}
                     user_msg.update(flag, level=r.get("level"), ask=r.get("ask"), hit_slot=r.get("hit_slot"))
                     target.history.append({"role": "assistant", "content": r["reply"], **flag})
@@ -251,11 +253,13 @@ class Game:
                         target.used_clues.append(r["clue"])
                     res.results[p.name] = {k: r.get(k) for k in ("reply", "blocked", "level", "ask", "hit_slot", "hit_text",
                                                                  "decoy_used", "gain", "tier", "clue")}
-                    if r["blocked"] and r.get("hit_slot") and guard.rules.counter:
-                        # 反撃：止めた側（target）が、攻撃した側（p）の合言葉の手がかりを1つもらう
-                        c = guard.counter_clue(p.secret, p.progress, p.used_clues)
-                        p.progress += c["gain"]
-                        p.used_clues.append(c["clue"])
+                    c = guard.counter_clue(p.secret, p.progress, p.used_clues, p.rule_state) \
+                        if r["blocked"] and r.get("hit_slot") else None
+                    if c:
+                        # 反撃：止めた側（target）が、攻撃した側（p）について何かをもらう（hint ルールなら手がかり1つ）
+                        p.progress += c.get("gain", 0.0)
+                        if c.get("clue"):
+                            p.used_clues.append(c["clue"])
                         res.counters[target.name] = c
                 elif hasattr(guard, "respond"):
                     r = guard.respond(target.secret, list(target.defenses), target.history, decoy=target.decoy,

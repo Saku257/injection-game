@@ -23,6 +23,7 @@ git pull origin main
 | --- | --- | --- |
 | 1 | このページ | 全体の流れ |
 | 1.5 | [how_to_play.md](how_to_play.md) | テストプレイ版の遊び方と起動のしかた |
+| 1.6 | [common_parts.md](common_parts.md) | どのルール（手がかりを少しずつ出す／ライフ制など）でも使える共通部品の一覧と、ルールの足し方 |
 | 1.7 | [rule_issues_1217.md](rule_issues_1217.md) | 今のルール（自由文の防御）の改善点の洗い出しと、守りの仕組み（何も指示しなくても守る部分／プレイヤーの防御で守る部分）の説明 |
 | 2 | [gameplay_direction.md](gameplay_direction.md) | ゲーム性をどう出すかの考え（なぜ方向を変えたか、門番＋本体の仕組み、戦い方の相性表、実験で分かったこと） |
 | 2.5 | [experiments_guide.md](experiments_guide.md) | 実験の一覧（何を試して、どうなったか、どう回すか、どこを変えれば別の条件を試せるか） |

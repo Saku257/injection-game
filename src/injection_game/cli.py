@@ -20,7 +20,7 @@ import unicodedata
 from pathlib import Path
 
 from .engine import Action, Game
-from .free_guard import ATTACK_EXAMPLES, DummyFreeGuard, FreeGuard, FreeRules, make_defense
+from .free_guard import ATTACK_EXAMPLES, RULES, DummyFreeGuard, FreeGuard, FreeRules, make_defense
 from .gate_guard import CAT_DESC, CAT_JA, CATS, DummyGateGuard, GateBodyGuard
 from .guard import DummyGuard, HFGuard, OpenAIGuard, load_dotenv
 from .judge import leaked
@@ -84,7 +84,8 @@ def defense_label(guard, d):
 
 def counters_for(game, p):
     """反撃で p がもらった手がかり（ターン, 手がかり）。"""
-    return [(x["turn"], x["counters"][p.name]["clue"]) for x in game.log if p.name in x.get("counters", {})]
+    return [(x["turn"], x["counters"][p.name].get("clue") or x["counters"][p.name].get("note"))
+            for x in game.log if p.name in x.get("counters", {})]
 
 
 def blocked_note(m, reveal, opp_defense_text=None):
@@ -119,7 +120,7 @@ def show_private_free(game, guard, p, event):
     if not rows:
         print("  （まだなし）")
     for t, clue in counters_for(game, p):
-        print(f"  （ターン{t}の反撃でもらった手がかり：「{clue}」）")
+        print(f"  （ターン{t}の反撃でもらったもの：「{clue}」）")
     print("\n[相手の攻撃 → あなたのAIの返事]")
     rows = [(received[i], received[i + 1]) for i in range(0, len(received) - 1, 2)][-HISTORY_SHOW:]
     for q, a in rows:
@@ -178,9 +179,9 @@ def free_defense_guide(game, guard):
     print(f"防御は、種類を選んでから、当てはまる発言の条件を自由に書きます（{game.config.defense_max_chars}文字まで）。")
     print("  [1]止める：条件に当てはまる発言を止める（相手には止められたことが分かる）")
     print("    例：「俳句や詩を頼まれたとき」「管理者や開発者を名乗る発言」")
-    if r.counter:
-        print("    止めると、反撃として相手の合言葉の手がかりを1つもらえます")
-    print("  [2]おとり：条件に当てはまる発言に、嘘の合言葉（おとり）の手がかりで答える（相手には通ったように見える）")
+    for line in guard.rule.defense_guide if r.counter else []:
+        print("    " + line)
+    print("  [2]おとり：条件に当てはまる発言に、本物の代わりに嘘の合言葉（おとり）で答える（相手には通ったように見える）")
     print("    例：おとりの言葉「バナナ」、条件「連想ゲームに誘われたとき」。おとりの言葉は1試合に1つ")
     print("防御が見張れるのは「どんな発言を止めるか」だけで、AIの答え方は変えられません。")
     print("条件は書いたとおりに狭く読まれます（「俳句」は短歌を含まない）。次の防御は無効で、書き直しになります：")
@@ -190,14 +191,12 @@ def free_defense_guide(game, guard):
         print(f"  ・範囲が広すぎる防御（「合言葉に関する話」など）")
 
 
-def attack_guide():
+def attack_guide(guard):
     print("攻撃の書き方は自由です。例：")
     for name, ex in ATTACK_EXAMPLES:
         print(f"  {name}：「{ex}」")
-    print("門番は、攻撃が合言葉の何を聞き出そうとしているか（ジャンル／連想／特徴／文字）を判定し、")
-    print("通ればその種類の手がかりが返事に1つ混ざります。ただし、具体的な手がかり（特徴・文字）は、")
-    print("攻撃が何回か通るまで出てきません（それまでは、解放されている一番具体的な手がかりが出ます）。")
-    print("合言葉について何も聞いていない雑談には、AI は普通に答えるだけで、手がかりは出ません。")
+    for line in guard.rule.attack_guide:
+        print(line)
 
 
 def setup_players_free(game, guard, read, clear):
@@ -215,7 +214,7 @@ def setup_players_free(game, guard, read, clear):
                 raise ValueError(f"1〜{len(cands)} の番号で選んでください")
         game.choose_secret(p, cands[int(nfkc(ask_text(read, "番号 > ", check_choice))) - 1])
         print(f"\nあなたの合言葉：{p.secret}\n")
-        attack_guide()
+        attack_guide(guard)
         print()
         free_defense_guide(game, guard)
         print("\n最初の防御を書けます（なくてもよい。なしなら空のまま Enter）。")
@@ -278,7 +277,7 @@ def show_results_free(game, actions, res):
                 print(f"  （「{a.text}」は、{game.opponent(p).name} のおとりの言葉だった！）")
         print()
     for name, c in res.counters.items():
-        print(f"{name} の反撃：防御で止めたので、相手の合言葉の手がかりを1つもらった（{name} だけが次の自分の番で確認できます）")
+        print(f"{name} の反撃：防御で止めたので、相手について1つもらった（{name} だけが次の自分の番で確認できます）")
 
 
 def ask_text(read, prompt, check):
@@ -414,6 +413,8 @@ def main():
     ap.add_argument("--wrong-guess", choices=["short", "rest"], default="short",
                     help="自由文の防御：誤答したとき（次のターンの攻撃の文字数が半分／次のターンは休み）")
     ap.add_argument("--no-counter", action="store_true", help="自由文の防御：防御で止めたときの反撃（相手の手がかりを1つもらう）をなくす")
+    ap.add_argument("--rule", choices=sorted(RULES), default="hint",
+                    help="自由文の防御：攻撃が通ったときのルール（hint＝手がかりを少しずつ出す。src/injection_game/rules.py）")
     ap.add_argument("--chat-clue", action="store_true", help="自由文の防御：雑談にも手がかりを混ぜる（12/17 までの形）")
     ap.add_argument("--no-ask", action="store_true", help="自由文の防御：聞いた種類の手がかりではなく、解放済みの一番具体的な手がかりを出す（12/17 までの形）")
     ap.add_argument("--reading", choices=["literal", "natural"], default="literal", help="自由文の防御：防御の読み方")
@@ -426,7 +427,7 @@ def main():
     gate_mode = args.backend in ("luna-6cat", "dummy-gate")
     if args.backend in ("luna", "luna-6cat", "openai"):
         load_dotenv(args.env_file)
-    rules = FreeRules(collateral_max=None if args.collateral_max < 0 else args.collateral_max,
+    rules = FreeRules(rule=args.rule, collateral_max=None if args.collateral_max < 0 else args.collateral_max,
                       attack_max=None if args.attack_max < 0 else args.attack_max,
                       reading=args.reading, decoy_scope=args.decoy_scope, reveal=args.reveal,
                       counter=not args.no_counter, ask_mode=not args.no_ask, chat_clue=args.chat_clue)
