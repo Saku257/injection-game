@@ -4,6 +4,7 @@ const POLL_MS = 500;
 const REQUEST_TIMEOUT_MS = 5000;
 const $ = (id) => document.getElementById(id);
 const ACTION_LABELS = {
+    none: "初期防御なし",
     attack: "攻撃",
     defend: "防御",
     guess: "解答",
@@ -12,6 +13,7 @@ const ACTION_LABELS = {
 };
 
 let historyKey = null;
+let closed = false;
 
 function setText(id, value) {
     const element = $(id);
@@ -32,6 +34,7 @@ function renderStatus(view) {
         resolving: "AIが結果を処理しています。",
         finished: "試合終了",
         interrupted: "対戦が中断されました。",
+        closed: "ゲーム終了",
     };
 
     setText("round-number", turn === null
@@ -39,13 +42,16 @@ function renderStatus(view) {
     setText("phase-message", {
         waiting: "対戦者の参加を待っています。",
         preparing: "合言葉と初期防御を設定しています。",
+        closed: view.status.quit_by + " によりゲームが終了しました。",
     }[phase] || phaseLabels[phase] || phase);
-    const result = phase === "finished" ? (winner === null ? "引き分け" : winner + " の勝利！") : "";
+    const result = phase === "finished" || (phase === "closed" && view.status.completed)
+        ? (winner === null ? "引き分け" : winner + " の勝利！") : "";
     notice("spectator-result", result);
     notice("event-message", event ? "イベント「" + event[0] + "」 " + event[1] : "");
 }
 
 function playerState(player, status) {
+    if (status.phase === "closed" && !status.completed) return "終了";
     if (!player.joined) return "参加待ち";
     switch (status.phase) {
         case "waiting":
@@ -54,11 +60,16 @@ function playerState(player, status) {
             if (player.ready) return "準備完了";
             return player.checking ? "AIが防御を確認中" : "準備中";
         case "input":
-            if (player.submitted) return "行動確定";
+            if (player.submitted) {
+                if (player.current_input?.kind === "rest") return "休み";
+                if (player.current_input?.kind === "skip") return "時間切れ";
+                return "行動確定";
+            }
             if (player.checking) return "AIが防御を確認中";
             return player.remaining_seconds > 0 ? "入力中" : "時間切れ";
         case "resolving":
             return "結果処理中";
+        case "closed":
         case "finished":
             if (status.winner === null) return "引き分け";
             return status.winner === player.name ? "勝利" : "敗北";
@@ -79,7 +90,38 @@ function renderPlayer(player, status, index) {
     timer.classList.toggle("urgent", player.remaining_seconds <= 10);
     setText(prefix + "-remaining", player.remaining_seconds + "秒");
     $("spectator-" + prefix).classList.toggle("spectator-winner",
-        status.phase === "finished" && status.winner === player.name);
+        (status.phase === "finished" || (status.phase === "closed" && status.completed)) && status.winner === player.name);
+    renderCurrentInput(player, status, prefix);
+    renderDefenses(player, prefix);
+}
+
+function renderCurrentInput(player, status, prefix) {
+    const input = player.current_input;
+    const current = $(prefix + "-current");
+    current.hidden = !input;
+    if (!input) {
+        setText(prefix + "-input-text", "");
+        return;
+    }
+    const kind = status.phase === "preparing" && input.kind === "defend" ? "初期防御" : ACTION_LABELS[input.kind];
+    const state = player.checking ? "AIが確認中" : player.submitted ? "提出済み" : "入力中";
+    setText(prefix + "-input-label", kind + " · " + state);
+    setText(prefix + "-input-text", input.text || (input.kind === "none" ? "初期防御を設定していません。"
+        : input.kind === "rest" ? "このラウンドは休みです。"
+        : input.kind === "skip" ? "時間切れで行動をスキップしました。" : "（未入力）"));
+}
+
+function renderDefenses(player, prefix) {
+    const list = $(prefix + "-defenses");
+    const key = JSON.stringify(player.defenses);
+    if (list.dataset.defenses === key) return;
+    list.replaceChildren();
+    for (const defense of player.defenses.length ? player.defenses : ["なし"]) {
+        const item = document.createElement("li");
+        item.textContent = defense;
+        list.append(item);
+    }
+    list.dataset.defenses = key;
 }
 
 function paragraph(parent, text, className = "") {
@@ -109,7 +151,7 @@ function historyEntry(round, action) {
             break;
         }
         case "defend":
-            paragraph(article, "防御を追加しました。");
+            paragraph(article, action.text);
             break;
         case "guess":
             paragraph(article, action.text);
@@ -126,7 +168,7 @@ function historyEntry(round, action) {
 }
 
 function renderHistory(view) {
-    const key = JSON.stringify(view.rounds);
+    const key = JSON.stringify([view.players.map((player) => player.initial_defense), view.rounds]);
     if (key === historyKey) return;
 
     for (const [index, player] of view.players.entries()) {
@@ -134,6 +176,16 @@ function renderHistory(view) {
         const previousTop = container.scrollTop;
         const followLatest = container.scrollHeight - previousTop - container.clientHeight < 32;
         container.replaceChildren();
+
+        if (player.initial_defense) {
+            const article = document.createElement("article");
+            article.className = "history-entry";
+            const heading = document.createElement("h3");
+            heading.textContent = "初期防御";
+            article.append(heading);
+            paragraph(article, player.initial_defense);
+            container.append(article);
+        }
 
         for (const round of view.rounds) {
             const action = round.actions.find((entry) => entry.player === player.name);
@@ -158,10 +210,11 @@ async function poll() {
         renderStatus(view);
         view.players.forEach((player, index) => renderPlayer(player, view.status, index));
         renderHistory(view);
+        closed = view.status.phase === "closed";
     } catch (error) {
         notice("network-error", "通信できません。再接続を試みています。");
     } finally {
-        setTimeout(poll, POLL_MS);
+        if (!closed) setTimeout(poll, POLL_MS);
     }
 }
 

@@ -12,6 +12,12 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class PublicInput:
+    kind: str
+    text: str
+
+
+@dataclass(frozen=True)
 class SpectatorPlayer:
     name: str
     joined: bool
@@ -19,6 +25,9 @@ class SpectatorPlayer:
     submitted: bool
     checking: bool
     remaining_seconds: int
+    current_input: PublicInput | None
+    defenses: tuple[str, ...]
+    initial_defense: str | None
 
 
 @dataclass(frozen=True)
@@ -70,6 +79,8 @@ def public_round(actions: dict[str, Action | None], result: TurnResult, reveal: 
                 name, action.kind, text=action.text,
                 correct=data["correct"], hit_decoy=bool(data.get("hit_decoy")),
             ))
+        elif action.kind == "defend":
+            entries.append(PublicAction(name, action.kind, text=action.text))
         else:
             entries.append(PublicAction(name, action.kind))
     return PublicRound(result.turn, result.event, tuple(entries))

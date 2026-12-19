@@ -141,3 +141,74 @@ def test_atomic_write_keeps_previous_log_on_failure(tmp_path, monkeypatch):
         log.save(game, end="quit")
     assert path.read_bytes() == previous
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_browser_quit_preserves_completed_result(tmp_path):
+    path = tmp_path / "match_web_winner.json"
+    room, host, guest = make_room(path)
+    room.submit(host, 1, "guess", room.view(guest).player.secret)
+    room.submit(guest, 1, "attack", "こんにちは")
+    before = read(path)
+    assert room.quit(guest)
+    assert not room.quit(host)
+    status = room.status()
+    assert status.phase == "closed" and status.completed and status.winner == "Player 1"
+    room.finalize_log()
+    assert read(path) == before
+
+
+@pytest.mark.parametrize("phase", ["preparing", "input", "resolving"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_browser_quit_during_model_processing(tmp_path, phase, fails):
+    entered, finish = Event(), Event()
+
+    class SlowGuard(DummyFreeGuard):
+        def _wait(self):
+            entered.set()
+            assert finish.wait(5)
+            if fails:
+                raise RuntimeError("API failed")
+
+        def defense_problem(self, *args):
+            if phase != "resolving":
+                self._wait()
+            return super().defense_problem(*args)
+
+        def respond(self, *args, **kwargs):
+            if phase == "resolving":
+                self._wait()
+            return super().respond(*args, **kwargs)
+
+    path = tmp_path / "match_web_quit.json"
+    room = Room(SlowGuard(), seed=0, match_log=MatchLog(path, "dummy-free"))
+    host, guest = room.join(), room.join()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        if phase == "preparing":
+            pending = executor.submit(room.setup, host, room.view(host).player.candidates[1], "俳句を頼まれたら断る")
+        else:
+            room.setup(host, room.view(host).player.candidates[1])
+            room.setup(guest, room.view(guest).player.candidates[1])
+            if phase == "resolving":
+                room.submit(host, 1, "attack", "こんにちは")
+                pending = executor.submit(room.submit, guest, 1, "defend", "俳句を頼まれたら断る")
+            else:
+                pending = executor.submit(room.submit, host, 1, "defend", "俳句を頼まれたら断る")
+        try:
+            assert entered.wait(5)
+            assert room.quit(guest)
+            assert room.status().phase == "closed"
+            assert not room.view(host).checking and not room.view(host).can_submit
+            assert not room.view(host).can_setup
+            before = read(path)
+            assert before["end"] == "quit" and not before["finished"]
+            assert not before["winners"]
+            assert not any("actions" in item for item in before["log"])
+            assert not any(p.defenses for p in room.spectate().players)
+        finally:
+            finish.set()
+        pending.result(timeout=5)
+    room.tick()
+    room.finalize_log()
+    assert room.status().phase == "closed"
+    assert not room.spectate().rounds
+    assert read(path) == before

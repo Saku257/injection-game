@@ -14,10 +14,11 @@ from time import monotonic
 from .engine import Action, Game, GameConfig, Player, TurnResult
 from .free_guard import split_defense
 from .match_log import MatchLog
-from .views import PublicRound, SpectatorPlayer, SpectatorView, public_round
+from .views import PublicInput, PublicRound, SpectatorPlayer, SpectatorView, public_round
 
 TURN_SECONDS = 60
 DEFENSE_EXTENSION_SECONDS = 20
+MAX_DRAFT_CHARS = 4096
 logger = logging.getLogger(__name__)
 
 
@@ -39,6 +40,8 @@ class RoomStatus:
     turn: int | None = None
     event: tuple[str, str] | None = None
     winner: str | None = None
+    quit_by: str | None = None
+    completed: bool = False
 
 
 @dataclass(frozen=True)
@@ -80,6 +83,8 @@ class RoundView:
 class PlayerView:
     status: RoomStatus
     player: PlayerDetails
+    is_host: bool
+    draft_revision: int
     ready: bool
     opponent_ready: bool
     can_setup: bool
@@ -110,6 +115,9 @@ class Room:
         self._ready: set[str] = set()
         self._checking: set[str] = set()
         self._submissions: dict[str, Action | None] = {}
+        self._drafts: dict[str, Action] = {}
+        self._draft_revisions = {p.name: 0 for p in self._game.players}
+        self._initial_defenses: dict[str, str] = {}
         self._deadlines: dict[str, float] = {}
         self._check_started_at: dict[str, float] = {}
         self._status = RoomStatus("waiting")
@@ -125,9 +133,32 @@ class Room:
         with self._lock:
             return self._status
 
+    def quit(self, token: str) -> bool:
+        """参加者からの終了要求を一度だけ受け付ける。"""
+        with self._lock:
+            player = self._player(token)
+            status = self._status
+            if status.phase == "closed":
+                return False
+            cancel = getattr(self._guard, "cancel", None)
+            if callable(cancel):
+                cancel()
+            # 推論中に変化するGameを参照せず、先に確定済みのログを保存する。
+            self._finalize_log_locked()
+            self._status = RoomStatus("closed", status.turn, status.event, status.winner,
+                                      quit_by=player.name, completed=status.phase == "finished")
+            self._drafts.clear()
+            self._checking.clear()
+            self._check_started_at.clear()
+            self._deadlines.clear()
+            self._submissions.clear()
+            return True
+
     def join(self) -> str:
         """空席に参加し、本人確認用のトークンを返す。"""
         with self._lock:
+            if self._status.phase == "closed":
+                raise RoomInputError("ゲームは終了しました")
             if self._status.phase != "waiting":
                 raise RoomInputError("すでに2人が参加しています")
             token = token_urlsafe(24)
@@ -149,6 +180,8 @@ class Room:
             return PlayerView(
                 status=self._status,
                 player=self._details[name],
+                is_host=player is self._game.players[0],
+                draft_revision=self._draft_revisions[name],
                 ready=name in self._ready,
                 opponent_ready=opponent in (self._ready if preparing else self._submissions),
                 can_setup=preparing and name not in self._ready and not checking,
@@ -164,7 +197,7 @@ class Room:
             )
 
     def spectate(self) -> SpectatorView:
-        """観戦者に公開できる進行状況と確定済みの行動を返す。"""
+        """観戦者に公開できる進行状況、入力、防御、行動履歴を返す。"""
         with self._lock:
             joined = {player.name for player in self._players.values()}
             players = tuple(
@@ -175,11 +208,51 @@ class Room:
                     submitted=player.name in self._submissions,
                     checking=player.name in self._checking,
                     remaining_seconds=self._remaining_seconds(player.name),
+                    current_input=self._spectator_input(player.name),
+                    defenses=self._details[player.name].defenses,
+                    initial_defense=self._initial_defenses.get(player.name),
                 )
                 for player in self._game.players
             )
             return SpectatorView(self._status, players, self._game.config.max_turns,
                                  tuple(self._public_rounds))
+
+    def _spectator_input(self, name: str) -> PublicInput | None:
+        if self._status.phase == "preparing":
+            action = self._drafts.get(name) if name not in self._ready else None
+        elif self._status.phase in ("input", "resolving"):
+            if name in self._submissions:
+                action = self._submissions[name]
+                if action is None:
+                    return PublicInput("rest", "")
+            else:
+                accepting_input = self._remaining_seconds(name) > 0 or name in self._checking
+                action = self._drafts.get(name) if accepting_input else None
+        else:
+            action = None
+        return PublicInput(action.kind, action.text) if action is not None else None
+
+    def update_draft(self, token: str, turn: int | None, kind: str, text: str, revision: int) -> int:
+        """入力途中の文章を公開用に保持する。ゲームの行動には使わない。"""
+        with self._lock:
+            player = self._player(token)
+            name = player.name
+            if self._status.phase == "preparing" and turn is None:
+                allowed = name not in self._ready and kind in ("none", "defend")
+            elif self._status.phase == "input" and turn == self._status.turn:
+                allowed = (name not in self._submissions and self._remaining_seconds(name) > 0
+                           and kind in ("attack", "defend", "guess"))
+            else:
+                allowed = False
+            if not allowed or name in self._checking:
+                raise RoomInputError("この入力は受け付けていません")
+            if revision != self._draft_revisions[name]:
+                raise RoomInputError("入力状態が更新されています")
+            if len(text) > MAX_DRAFT_CHARS or (kind == "none" and text):
+                raise RoomInputError("入力途中の文章が無効です")
+            self._drafts[name] = Action(kind, text)
+            self._draft_revisions[name] += 1
+            return self._draft_revisions[name]
 
     def setup(self, token: str, secret: str, defense: str | None = None) -> None:
         """合言葉と任意の初期防御を確定する。両者が準備できたら試合開始。"""
@@ -195,21 +268,29 @@ class Room:
             if defense:
                 self._validate(player, Action("defend", defense))
             self._checking.add(player.name)
+            self._draft_revisions[player.name] += 1
+            self._drafts[player.name] = Action("defend" if defense else "none", defense)
 
         # 防御チェック中にも状態取得と相手の入力を受け付ける。
         try:
             decoy = self._check_defense(defense, None, secret) if defense else None
         except BaseException:
             with self._lock:
+                if self._status.phase == "closed":
+                    return
                 self._checking.remove(player.name)
             raise
 
         with self._lock:
+            if self._status.phase == "closed":
+                return
             self._checking.remove(player.name)
             self._game.choose_secret(player, secret)
             if defense:
                 self._game.set_initial(player, defense, decoy)
+                self._initial_defenses[player.name] = defense
             self._ready.add(player.name)
+            self._drafts.pop(player.name, None)
             self._cache_details()
             if len(self._ready) == 2:
                 self._start_turn()
@@ -233,6 +314,8 @@ class Room:
                 raise RoomInputError("攻撃・防御・解答のどれかを選んでください")
             self._validate(player, action)
             self._checking.add(player.name)
+            self._draft_revisions[player.name] += 1
+            self._drafts[player.name] = action
             if kind == "defend":
                 self._check_started_at[player.name] = now
 
@@ -241,6 +324,8 @@ class Room:
                 self._check_defense(action.text, player.decoy, player.secret)
         except BaseException as error:
             with self._lock:
+                if self._status.phase == "closed":
+                    return
                 self._checking.remove(player.name)
                 if kind == "defend":
                     started = self._check_started_at.pop(player.name)
@@ -250,10 +335,13 @@ class Room:
             raise
 
         with self._lock:
+            if self._status.phase == "closed":
+                return
             self._checking.remove(player.name)
             self._check_started_at.pop(player.name, None)
             self._deadlines.pop(player.name)
             self._submissions[player.name] = action
+            self._drafts.pop(player.name, None)
             if len(self._submissions) < 2:
                 return
             actions = self._claim_turn()
@@ -268,6 +356,7 @@ class Room:
             for name, deadline in tuple(self._deadlines.items()):
                 if name not in self._checking and now >= deadline:
                     self._submissions[name] = Action("skip", "")
+                    self._drafts.pop(name, None)
                     del self._deadlines[name]
             if len(self._submissions) < 2:
                 return
@@ -302,6 +391,8 @@ class Room:
         if kind == "decoy" and not word:
             raise RoomInputError("おとりの言葉を書いてください")
         with self._guard_lock:
+            if self.status().phase == "closed":
+                return None
             problem = self._guard.defense_problem(text, current_decoy, secret)
             if problem:
                 raise DefenseRejected(problem)
@@ -326,6 +417,7 @@ class Room:
 
     def _start_turn(self) -> None:
         event = self._game.begin_turn()
+        self._drafts.clear()
         self._submissions = {p.name: None for p in self._game.players if p.resting}
         deadline = self._clock() + TURN_SECONDS
         self._deadlines = {p.name: deadline for p in self._game.players if not p.resting}
@@ -339,18 +431,25 @@ class Room:
     def _resolve_turns(self, actions: dict[str, Action | None]) -> None:
         # 推論中はゲーム状態を変更する操作を拒否し、表示にはキャッシュを使う。
         while True:
+            if self.status().phase == "closed":
+                return
             try:
                 result = self._game.resolve_turn(actions, self._guard)
             except BaseException:
                 with self._lock:
+                    if self._status.phase == "closed":
+                        return
                     self._status = RoomStatus("interrupted", self._status.turn, self._status.event)
+                    self._drafts.clear()
                     self._save_log(end="error")
                 raise
             with self._lock:
+                if self._status.phase == "closed":
+                    return
                 self._publish_result(actions, result)
                 if self._game.is_over():
                     winner = self._game.winners[0].name if len(self._game.winners) == 1 else None
-                    self._status = RoomStatus("finished", result.turn, result.event, winner)
+                    self._status = RoomStatus("finished", result.turn, result.event, winner, completed=True)
                     self._cache_details()
                     self._save_log(end="finished")
                     return
@@ -376,18 +475,21 @@ class Room:
     def finalize_log(self) -> None:
         """サーバー終了時に、最後の確定済みのログを確定する。"""
         with self._lock:
-            if self._match_log is None or self._log_finalized or not self._players:
-                return
-            try:
-                if self._status.phase == "resolving":
-                    self._match_log.finish_last_snapshot("quit")
-                else:
-                    end = {"finished": "finished", "interrupted": "error"}.get(self._status.phase, "quit")
-                    self._save_log(end=end)
-            except OSError:
-                logger.exception("対戦ログを保存できませんでした")
-            finally:
-                self._log_finalized = True
+            self._finalize_log_locked()
+
+    def _finalize_log_locked(self) -> None:
+        if self._match_log is None or self._log_finalized or not self._players:
+            return
+        try:
+            if self._status.phase == "resolving" or self._checking:
+                self._match_log.finish_last_snapshot("quit")
+            else:
+                end = {"finished": "finished", "interrupted": "error"}.get(self._status.phase, "quit")
+                self._save_log(end=end)
+        except OSError:
+            logger.exception("対戦ログを保存できませんでした")
+        finally:
+            self._log_finalized = True
 
     def _publish_result(self, actions: dict[str, Action | None], result: TurnResult) -> None:
         ordered_actions = {player.name: actions[player.name] for player in self._game.players}

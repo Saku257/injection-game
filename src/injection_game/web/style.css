@@ -25,6 +25,7 @@ body { margin: 0; }
 }
 h1 { font-size: 1.15rem; margin: 0; letter-spacing: .03em; }
 .player-name { font-size: .88rem; font-weight: 600; white-space: nowrap; }
+.header-actions { display: flex; align-items: center; gap: 12px; }
 main { width: min(1120px, 100% - 48px); margin: 16px auto 24px; }
 h2 { font-size: 1.05rem; margin: 0 0 .8rem; font-weight: 650; }
 p { margin: .45rem 0; }
@@ -119,6 +120,9 @@ textarea, input[type="text"] {
 textarea { resize: vertical; min-height: 80px; }
 :focus-visible { outline: 2px solid #187d88; outline-offset: 2px; }
 input[readonly] { background: #edf2f4; }
+.url-row { display: flex; gap: 8px; align-items: center; }
+.url-row input { min-width: 0; flex: 1; margin-top: 0; }
+.url-row button { min-width: 0; flex-shrink: 0; padding: 10px 14px; }
 textarea:disabled, input:disabled { opacity: .65; }
 .count { min-height: 1.4em; color: var(--muted); text-align: right; font-size: .8rem; font-variant-numeric: tabular-nums; }
 .count.over-limit { color: #a52c33; font-weight: 600; }
@@ -136,12 +140,17 @@ button {
 }
 button:hover:not(:disabled) { background: #12565a; }
 button:disabled { background: #8c9ea6; cursor: default; }
+.quit-button { min-width: 0; padding: 7px 12px; font-size: .85rem; white-space: nowrap; background: #a52c33; }
+.quit-button:hover:not(:disabled) { background: #84232a; }
 .result-panel { text-align: center; padding: 24px; }
 .result-panel h2 { font-size: 1.65rem; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
 @media (max-width: 650px) {
     .header-inner, main { width: calc(100% - 24px); }
+    .header-inner { gap: 8px; }
+    .header-actions { gap: 6px; }
+    .quit-button { padding: 7px 9px; }
     main { margin-top: 12px; }
     .panel { padding: 14px; }
     .own-panel, .history-grid { grid-template-columns: 1fr; }
@@ -171,7 +180,14 @@ button:disabled { background: #8c9ea6; cursor: default; }
 .spectator-player-header h2 { margin: 0 0 3px; font-size: 1.2rem; }
 .spectator-player-state { font-size: .9rem; color: var(--muted); margin: 0; }
 .spectator-player .timer strong { font-size: 1.65rem; }
-.spectator-history { height: clamp(280px, 60vh, 640px); }
+.spectator-current, .spectator-defenses { margin-bottom: 14px; padding: 10px 12px; border-radius: 6px; }
+.spectator-current { background: #e9f5f3; border: 1px solid #a4c3c4; }
+.spectator-defenses { background: #f3f6f7; }
+.spectator-current h3, .spectator-defenses h3, .spectator-history-title {
+    font-size: .88rem; margin: 0 0 6px; color: var(--muted);
+}
+.spectator-input-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; }
+.spectator-history { height: clamp(240px, 44vh, 520px); }
 .spectator-history .history-entry h3 { font-size: .9rem; }
 .spectator-history .history-entry p { font-size: 1rem; }
 .spectator-winner { border-color: var(--accent); }

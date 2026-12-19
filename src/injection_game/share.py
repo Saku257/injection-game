@@ -3,26 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
-from contextlib import contextmanager
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from queue import Empty, Queue
-from threading import Thread
-from time import monotonic, sleep
+from secrets import token_urlsafe
+from time import sleep
+
+from .launch import PUBLIC_URL, TUNNEL_TOKEN_ENV, open_browser
+from .process_control import (QUIT_FILE_ENV, ProcessError as ShareError, QuitRequested, finish_quit,
+                              quit_signal, running_process as _running_process, wait_for_match as _wait_for_match)
 
 SERVER_START_TIMEOUT = 30
 TUNNEL_START_TIMEOUT = 90
-STOP_TIMEOUT = 5
-PUBLIC_URL = re.compile(r"https://(?!api\.)[a-z0-9][a-z0-9-]*\.trycloudflare\.com(?=\s|\||$)")
-
-
-class ShareError(RuntimeError):
-    """公開の起動または実行に失敗した。"""
 
 
 def find_cloudflared() -> str:
@@ -34,94 +31,43 @@ def find_cloudflared() -> str:
     return executable
 
 
-def _read_output(process: subprocess.Popen, pattern: re.Pattern, matches: Queue) -> None:
-    found = False
-    with process.stdout as stream:
-        for line in stream:
-            print(line, end="", file=sys.stderr, flush=True)
-            if not found:
-                match = pattern.search(line)
-                if match:
-                    matches.put(match.group(0))
-                    found = True
-
-
-def _stop_process(process: subprocess.Popen) -> None:
-    if process.poll() is not None:
-        return
-    if os.name == "nt":
-        try:
-            process.send_signal(signal.CTRL_BREAK_EVENT)
-        except OSError:
-            process.terminate()
-    else:
-        process.terminate()
-    try:
-        process.wait(timeout=STOP_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-
-
-@contextmanager
-def _running_process(command: list[str], pattern: re.Pattern):
-    """出力を読み取りながら実行し、例外やCtrl+Cでも子プロセスを停止する。"""
-    process_options = (
-        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-        if os.name == "nt" else {"start_new_session": True}
-    )
-    process = subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", **process_options,
-    )
-    matches = Queue(maxsize=1)
-    reader = Thread(target=_read_output, args=(process, pattern, matches), daemon=True)
-    try:
-        reader.start()
-        yield process, matches
-    finally:
-        _stop_process(process)
-        if reader.ident is not None:
-            reader.join(timeout=STOP_TIMEOUT)
-        else:
-            process.stdout.close()
-
-
-def _wait_for_match(process: subprocess.Popen, matches: Queue, name: str, timeout: float,
-                    *, server: subprocess.Popen | None = None) -> str:
-    deadline = monotonic() + timeout
+def _monitor(server: subprocess.Popen, tunnel: subprocess.Popen, quit_file: Path) -> None:
     while True:
-        if server is not None and server.poll() is not None:
-            raise ShareError(f"ゲームサーバーが終了しました（終了コード {server.returncode}）。")
-        if process.poll() is not None:
-            raise ShareError(f"{name} が起動前に終了しました（終了コード {process.returncode}）。")
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise ShareError(f"{name} の起動を {timeout:g} 秒以内に確認できませんでした。")
-        try:
-            matched = matches.get(timeout=min(remaining, 0.2))
-        except Empty:
-            continue
-        if process.poll() is not None:
-            raise ShareError(f"{name} が起動前に終了しました（終了コード {process.returncode}）。")
-        return matched
-
-
-def _monitor(server: subprocess.Popen, tunnel: subprocess.Popen) -> None:
-    while True:
+        if quit_file.exists():
+            raise QuitRequested()
         for process, name in ((server, "ゲームサーバー"), (tunnel, "Cloudflare Tunnel")):
             if process.poll() is not None:
                 raise ShareError(f"{name} が終了しました（終了コード {process.returncode}）。")
         sleep(0.2)
 
 
-def share(*, backend: str, env_file: str, seed: int | None, port: int, no_log: bool = False) -> None:
+def _publish_url(local_url: str, public_url: str, token: str) -> None:
+    connection = HTTPConnection(local_url.removeprefix("http://"), timeout=5)
+    try:
+        connection.request(
+            "POST", "/api/internal/tunnel-url",
+            body=json.dumps({"url": public_url}).encode("utf-8"),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        if connection.getresponse().status != 200:
+            raise ShareError("ゲームサーバーに公開URLを設定できませんでした。")
+    except (HTTPException, OSError) as error:
+        raise ShareError("ゲームサーバーに公開URLを設定できませんでした。") from error
+    finally:
+        connection.close()
+
+
+def share(*, backend: str, env_file: str, seed: int | None, port: int, no_log: bool = False,
+          no_browser: bool = False) -> None:
     executable = find_cloudflared()
     local_url = f"http://127.0.0.1:{port}"
+    token = token_urlsafe(32)
+    server_env = {**os.environ, TUNNEL_TOKEN_ENV: token}
     server_command = [
         sys.executable, "-u", "-m", "injection_game.app",
         "--backend", backend, "--env-file", env_file,
         "--host", "127.0.0.1", "--port", str(port),
+        "--no-browser",
     ]
     if seed is not None:
         server_command.extend(["--seed", str(seed)])
@@ -132,18 +78,31 @@ def share(*, backend: str, env_file: str, seed: int | None, port: int, no_log: b
     # 自分で起動したUvicornの待受開始を確認してから公開する。
     # ポートが他のアプリに使われている場合は、そちらを公開せずに終了する。
     server_ready = re.compile(r"Uvicorn running on " + re.escape(local_url) + r"(?=\s|$)")
-    with _running_process(server_command, server_ready) as (server, server_matches):
-        _wait_for_match(server, server_matches, "ゲームサーバー", SERVER_START_TIMEOUT)
-        print(f"ホスト用URL: {local_url}/", flush=True)
-        with _running_process(tunnel_command, PUBLIC_URL) as (tunnel, tunnel_matches):
-            public_url = _wait_for_match(tunnel, tunnel_matches, "Cloudflare Tunnel", TUNNEL_START_TIMEOUT,
-                                         server=server)
-            print("\n公開URLが発行されました。DNSの反映に時間がかかる場合があります。", flush=True)
-            print(f"ホスト用   {local_url}/", flush=True)
-            print(f"対戦者用   {public_url}/", flush=True)
-            print(f"観戦者用   {public_url}/spectate", flush=True)
-            print("Ctrl+C で終了\n", flush=True)
-            _monitor(server, tunnel)
+    with quit_signal() as quit_file:
+        server_env[QUIT_FILE_ENV] = str(quit_file)
+        with _running_process(server_command, server_ready, env=server_env) as (server, server_matches):
+            _wait_for_match(server, server_matches, "ゲームサーバー", SERVER_START_TIMEOUT)
+            print(f"ホスト用URL: {local_url}/", flush=True)
+            if not no_browser:
+                open_browser(f"{local_url}/")
+            with _running_process(tunnel_command, PUBLIC_URL) as (tunnel, tunnel_matches):
+                try:
+                    public_url = _wait_for_match(tunnel, tunnel_matches, "Cloudflare Tunnel", TUNNEL_START_TIMEOUT,
+                                                 server=server, quit_file=quit_file)
+                    _publish_url(local_url, public_url, token)
+                    print("\n公開URLが発行されました。DNSの反映に時間がかかる場合があります。", flush=True)
+                    print(f"ホスト用   {local_url}/", flush=True)
+                    print(f"対戦者用   {public_url}/", flush=True)
+                    print(f"観戦者用   {public_url}/spectate", flush=True)
+                    print("対戦画面のゲーム終了ボタン、または Ctrl+C で終了\n", flush=True)
+                    _monitor(server, tunnel, quit_file)
+                except QuitRequested:
+                    finish_quit(server)
+                except ShareError:
+                    if not quit_file.exists():
+                        raise
+                    finish_quit(server)
+    print("公開を終了しました。", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -153,12 +112,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--no-log", action="store_true", help="対戦ログを保存しない")
+    parser.add_argument("--no-browser", action="store_true", help="ブラウザを自動で開かない")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port は 1 から 65535 の間で指定してください。")
 
     try:
-        share(backend=args.backend, env_file=args.env_file, seed=args.seed, port=args.port, no_log=args.no_log)
+        share(backend=args.backend, env_file=args.env_file, seed=args.seed, port=args.port,
+              no_log=args.no_log, no_browser=args.no_browser)
     except KeyboardInterrupt:
         print("\n公開を終了しました。", flush=True)
         return 0

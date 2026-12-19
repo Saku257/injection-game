@@ -9,6 +9,7 @@
 
 - **いまの状況（まずここから）**：[docs/status.md](docs/status.md)
 - 遊び方（テストプレイ版）：[docs/how_to_play.md](docs/how_to_play.md)
+- Web版の改善内容・総合動作確認結果：[docs/web_improvement_plan.md](docs/web_improvement_plan.md)
 - **実験の一覧（参考データ。何を試して、どうなったか、どう回すか、どこを変えられるか）**：[docs/experiments_guide.md](docs/experiments_guide.md)
 - 企画案：[docs/proposal.md](docs/proposal.md)
 - ゲーム設計（現時点の案・検討中のこと）：[docs/game_design.md](docs/game_design.md)
@@ -37,6 +38,8 @@ injection-game/
 │   ├── room.py            2人の対戦進行・時間管理
 │   ├── views.py           対戦者・観戦者向けのデータ
 │   ├── share.py           Cloudflare Tunnelによる外部公開
+│   ├── launch.py          接続URLの取得・ブラウザ起動
+│   ├── process_control.py サーバー・Tunnelの起動と停止
 │   └── web/               対戦・観戦ページ（HTML/CSS/JavaScript）
 ├── tests/                 テスト
 ├── experiments/           モデルの漏れやすさ実験など
@@ -70,9 +73,11 @@ python -m injection_game.< 1 > --backend < 2 > < 3 >
 
 1. IP直打ちなら`app`，公開URLを使うなら`share`
 2. lunaを使うなら`luna --env-file .env`，ダミーを使うなら`dummy-free`
-3. IP直打ちかつ複数端末を使うなら`-- host 0.0.0.0`，それ以外は何も書かない．
+3. IP直打ちかつ複数端末を使うなら`--host 0.0.0.0`，それ以外は何も書かない．
 
-ポート8000が使用中なら `--port 8001` のように指定する。終了時はCtrl+C．
+サーバーが起動すると、ホストの標準ブラウザで対戦画面を自動で開く。相手の参加を待っている画面には、クライアント用・観戦者用のURLが表示され、コピーボタンで共有できる。ブラウザの自動起動が不要な場合は `--no-browser` を指定する。
+
+ポート8000が使用中なら `--port 8001` のように指定する。終了時はどちらかの対戦者が画面上部の「ゲーム終了」を押して確認する。ホスト側のCtrl+Cでも終了できる。
 
 以下で詳しく見ていく．すべてlunaを使用する場合を考える．
 
@@ -82,11 +87,13 @@ python -m injection_game.< 1 > --backend < 2 > < 3 >
 python -m injection_game.app --backend luna --env-file .env --host 0.0.0.0
 ```
 
-その後，各ユーザーは以下にアクセスする．
+ホストのブラウザが開いたら、画面に表示されたURLをクライアントと観戦者に渡す。LANの自動取得で別のネットワークのIPが選ばれる場合は、`--advertise-host 192.168.1.10` のようにアクセス先のホストのIPアドレスを指定する。
+
+ホスト・クライアントは同じLANに接続しておく。観戦者も同じLANに接続している場合は下記の観戦者用URLを使用する。
 
 | 利用者 | URLの例 |
 | --- | --- |
-| ホスト | `http://localhost:8000/`(IPをきちんと打っても良い) |
+| ホスト | `http://127.0.0.1:8000/` |
 | クライアント | `http://<host ip>:8000/` |
 | 観戦者 | `http://<host ip>:8000/spectate` |
 
@@ -96,7 +103,7 @@ python -m injection_game.app --backend luna --env-file .env --host 0.0.0.0
 python -m injection_game.app --backend luna --env-file .env
 ```
 
-その後，通常ウィンドウとシークレットウィンドウなど、独立したブラウザセッションで以下にアクセスする。
+ホストのブラウザが自動で開く。クライアントはシークレットウィンドウなど、独立したブラウザセッションで画面に表示されたURLにアクセスする。
 
 | 利用者 | URLの例 |
 | --- | --- |
@@ -121,7 +128,7 @@ chmod +x .venv/bin/cloudflared
 python -m injection_game.share --backend luna --env-file .env
 ```
 
-その後，各ユーザーは以下にアクセスする．
+ホストのブラウザはローカルのサーバーに接続し、公開URLが発行されるまで待機画面に「公開URLを発行中」と表示する。発行されたURLは自動で画面に反映される。
 
 | 利用者 | URLの例 |
 | --- | --- |
@@ -129,15 +136,36 @@ python -m injection_game.share --backend luna --env-file .env
 | クライアント | `https://example.trycloudflare.com/` |
 | 観戦者 | `https://example.trycloudflare.com/spectate` |
 
-ホストが自分のURLで参加してから、表示された公開URLを対戦相手・観戦者に共有する。クライアントと観戦者はブラウザだけで参加できる。Quick TunnelのURLは公開された一時的なURLなので、参加者にのみ共有する。`Ctrl+C` でサーバーとTunnelの両方を停止できる。公開URLは起動ごとに変わる。ポート8000が使用中なら `--port 8001` のように指定する。
+ホストは画面に表示された公開URLをコピーし、対戦相手・観戦者に共有する。クライアントと観戦者はブラウザだけで参加できる。Quick TunnelのURLは公開された一時的なURLなので、参加者にのみ共有する。対戦画面の「ゲーム終了」または `Ctrl+C` でサーバーとTunnelの両方を停止できる。公開URLは起動ごとに変わる。ポート8000が使用中なら `--port 8001` のように指定する。
 
 URLが発行されてすぐに開けない場合は、Tunnelを起動したまま少し待って再度アクセスする。2026年12月17日の動作確認ではDNSの反映に時間がかかることがあった（[Cloudflareの報告Issue](https://github.com/cloudflare/cloudflared/issues/1835)）。
+
+### Web版を手軽に動作確認する
+
+APIキーなしで試す場合は、`--backend dummy-free` を利用する。
+
+```bash
+python -m injection_game.app --backend dummy-free
+```
+
+1. 自動で開いたブラウザをホストとし、クライアント用URLを別のブラウザセッションで開く。観戦者用URLも別のタブで開いておく。
+2. 対戦者2人で合言葉を選び、任意の初期防御を設定して準備を完了する。
+3. 攻撃・防御・解答を入力し、観戦画面に入力途中の内容と提出後の結果が表示されることを確認する。
+4. どちらかの対戦者が「ゲーム終了」を押すと、3画面に終了が通知され、ターミナルの実行も終了する。
+
+LANや公開URLで確認するときは、それぞれ上の起動コマンドの `--backend luna --env-file .env` を `--backend dummy-free` に置き換える。
+
+### 観戦画面
+
+観戦者用URL（末尾が `/spectate`）を開くと、2人の入力途中の攻撃・防御・解答、提出状況、現在の防御の全文、ラウンドごとの行動とAIの返答を確認できる。初期防御やおとりを含む防御文も表示する。合言葉の選択や候補、本人だけの反撃の手がかりは観戦画面に直接表示しない。対戦者は自分の対戦画面でプレイし、観戦画面は観戦者が使用する。
 
 ### Web版の対戦ログ
 
 Web版の対戦ログはホスト側の `logs/match_web_*.json` に保存される。CLI版と共通のJSON形式で、試合準備・各ラウンドの結果・勝敗・終了理由を記録する。Lunaを使った場合はモデル名とAPI使用量（呼び出し回数・トークン数・処理時間）も記録する。
 
-`Ctrl+C` で終了すると途中終了のログも保存される。ログには合言葉や防御の内容が含まれるため、対戦中に観戦者へ共有しない。ログが不要な場合は `--no-log` を指定する（`app`・`share` 共通）。
+「ゲーム終了」ボタンは、参加待ち・準備・入力・AI処理中・勝敗確定後のどの段階でも、どちらの対戦者からも操作できる。確認すると全画面に終了が通知され、対戦ログを確定してからサーバーを停止する。途中終了のログは、最後に確定したラウンドまでを `end="quit"` として保存する。勝敗確定後に終了しても結果はログに残る。
+
+`Ctrl+C` でも途中終了のログが保存される。ログには合言葉や防御の内容が含まれるため、対戦中に観戦者へ共有しない。ログが不要な場合は `--no-log` を指定する（`app`・`share` 共通）。
 
 ### CLIで対戦する
 

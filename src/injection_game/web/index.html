@@ -11,7 +11,10 @@
     <header class="site-header">
         <div class="header-inner">
             <h1>インジェクションゲーム</h1>
-            <span id="player-name" class="player-name"></span>
+            <div class="header-actions">
+                <span id="player-name" class="player-name"></span>
+                <button id="quit-game" class="quit-button" type="button" hidden>ゲーム終了</button>
+            </div>
         </div>
     </header>
     <main>
@@ -37,6 +40,24 @@
         <p id="network-error" class="notice error" role="status" hidden></p>
         <p id="action-error" class="notice error" role="alert" hidden></p>
         <p id="event-message" class="notice event" hidden></p>
+
+        <section id="sharing-panel" class="panel narrow" hidden>
+            <h2>参加URLの共有</h2>
+            <p id="sharing-pending" role="status" hidden>公開URLを発行中です…</p>
+            <div id="sharing-links" hidden>
+                <label class="field" for="client-url">クライアント用URL</label>
+                <div class="url-row">
+                    <input id="client-url" type="text" readonly>
+                    <button id="copy-client-url" type="button">コピー</button>
+                </div>
+                <label class="field" for="spectator-url">観戦者用URL</label>
+                <div class="url-row">
+                    <input id="spectator-url" type="text" readonly>
+                    <button id="copy-spectator-url" type="button">コピー</button>
+                </div>
+                <p id="copy-status" class="muted" role="status"></p>
+            </div>
+        </section>
 
         <section id="setup-panel" class="panel narrow" hidden>
             <h2>試合準備</h2>

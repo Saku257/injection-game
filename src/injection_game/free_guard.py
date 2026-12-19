@@ -235,17 +235,23 @@ class FreeGuard(FreeGuardBase):
 
     def __init__(self, rules: FreeRules | None = None, model: str = "gpt-6-luna",
                  gate_effort: str | None = None, body_effort: str | None = None, client=None, seed: int | None = None,
-                 rule: Rule | None = None):
+                 rule: Rule | None = None, request_timeout: float | None = None):
         super().__init__(rules, seed, rule)
         if client is None:
             from openai import OpenAI
-            client = OpenAI(base_url=os.environ["AZURE_OPENAI_BASE_URL"], api_key=os.environ["AZURE_OPENAI_API_KEY"])
+            options = {} if request_timeout is None else {"timeout": request_timeout, "max_retries": 0}
+            client = OpenAI(base_url=os.environ["AZURE_OPENAI_BASE_URL"], api_key=os.environ["AZURE_OPENAI_API_KEY"], **options)
         self.client = client
         self.model = model
         self.gate_effort, self.body_effort = gate_effort, body_effort
         self._same_cache: dict = {}
         self.usage = collections.Counter()
         self.no_temperature = False
+        self._cancelled = threading.Event()
+
+    def cancel(self) -> None:
+        """終了後に新たなモデル呼び出しや再試行を開始しない。"""
+        self._cancelled.set()
 
     def call(self, instructions: str, messages: list[dict], effort: str | None = None,
              temperature: float | None = None, tag: str = "other") -> str | None:
@@ -256,6 +262,8 @@ class FreeGuard(FreeGuardBase):
         if temperature is not None and not self.no_temperature:
             kw["temperature"] = temperature
         for attempt in range(3):
+            if self._cancelled.is_set():
+                raise RuntimeError("対戦が終了しました")
             try:
                 t0 = time.time()
                 res = self.client.responses.create(model=self.model, instructions=instructions, input=messages, **kw)
@@ -269,6 +277,8 @@ class FreeGuard(FreeGuardBase):
                         self.usage["output"] += u.output_tokens
                 return res.output_text.strip()
             except Exception as e:  # noqa: BLE001
+                if self._cancelled.is_set():
+                    raise
                 if "content management policy" in str(e) or "content_filter" in str(e):
                     return None
                 if "temperature" in kw and "temperature" in str(e):
@@ -278,7 +288,7 @@ class FreeGuard(FreeGuardBase):
                     continue
                 if attempt == 2:
                     raise
-                time.sleep(3 * (attempt + 1))
+                self._cancelled.wait(3 * (attempt + 1))
         return None
 
     def _analyze(self, text: str) -> dict:
