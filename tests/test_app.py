@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
+import re
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from injection_game import app as app_module
 from injection_game.app import create_app
 from injection_game.engine import GameConfig
 from injection_game.free_guard import DummyFreeGuard, FreeGuard
@@ -21,10 +23,12 @@ class Clock:
         return self.now
 
 
-def client_for(guard=None, *, clock=None, config=None, raise_server_exceptions=True):
+def client_for(guard=None, *, clock=None, config=None, raise_server_exceptions=True, guard_factory=None):
     room = Room(guard if guard is not None else DummyFreeGuard(seed=0),
                 seed=0, config=config, clock=clock or monotonic)
-    return room, TestClient(create_app(room), raise_server_exceptions=raise_server_exceptions)
+    if guard is None and guard_factory is None:
+        guard_factory = lambda seed: DummyFreeGuard(seed=seed)
+    return room, TestClient(create_app(room, guard_factory=guard_factory), raise_server_exceptions=raise_server_exceptions)
 
 
 def join(client):
@@ -41,14 +45,17 @@ def state(client, player):
 
 
 def setup(client, player, defense=None):
-    secret = state(client, player)["player"]["candidates"][1]
-    response = client.post("/api/setup", headers=player, json={"secret": secret, "defense": defense})
+    view = state(client, player)
+    secret = view["player"]["candidates"][1]
+    response = client.post("/api/setup", headers=player, json={"secret": secret, "defense": defense,
+                                                              "match_id": view["status"]["match_id"]})
     assert response.status_code == 200
     return secret
 
 
-def submit(client, player, kind, text, turn=1):
-    return client.post("/api/action", headers=player, json={"turn": turn, "kind": kind, "text": text})
+def submit(client, player, kind, text, turn=1, match_id=1):
+    return client.post("/api/action", headers=player, json={"turn": turn, "kind": kind, "text": text,
+                                                           "match_id": match_id})
 
 
 def prepare(client):
@@ -94,12 +101,36 @@ def test_player_page_and_static_assets():
         assert 'id="setup-form"' in page.text and 'id="action-form"' in page.text
         assert 'id="client-url"' in page.text and 'id="spectator-url"' in page.text
         assert 'id="quit-game"' in page.text
+        assert 'id="restart-game"' in page.text
         assert '/static/game.js' in page.text and '/static/style.css' in page.text
         assert client.get("/static/style.css").status_code == 200
         assert "text/css" in client.get("/static/style.css").headers["Content-Type"]
         assert client.get("/static/game.js").status_code == 200
         assert "/api/action" in client.get("/static/game.js").text
+        assert "/api/restart" in client.get("/static/game.js").text
         assert client.get("/api/status").json()["phase"] == "waiting"
+
+
+def test_web_asset_urls_change_when_files_are_updated(tmp_path, monkeypatch):
+    for filename in ("index.html", "spectate.html", "game.js", "spectate.js", "style.css"):
+        (tmp_path / filename).write_bytes((app_module.WEB_DIR / filename).read_bytes())
+    monkeypatch.setattr(app_module, "WEB_DIR", tmp_path)
+    with TestClient(create_app(Room(DummyFreeGuard()))) as client:
+        def asset_urls(page):
+            response = client.get(page)
+            assert response.headers["Cache-Control"] == "no-cache"
+            return re.findall(r'"(/static/[^"?]+\?v=[0-9a-f]{16})"', response.text)
+
+        before = asset_urls("/")
+        spectator_before = asset_urls("/spectate")
+        assert len(before) == len(spectator_before) == 2
+        assert before[0] == spectator_before[0]
+        assert client.get(before[1]).headers["Cache-Control"] == "no-cache"
+        (tmp_path / "game.js").write_text("// updated game script", encoding="utf-8")
+        after = asset_urls("/")
+        assert after[0] == before[0] and after[1] != before[1]
+        assert client.get(after[1]).text == "// updated game script"
+        assert asset_urls("/spectate") == spectator_before
 
 
 def test_direct_sharing_links_are_host_only():
@@ -144,6 +175,7 @@ def test_spectator_page_and_assets_do_not_consume_seats():
         assert page.status_code == 200
         assert "text/html" in page.headers["Content-Type"]
         assert 'id="player-1-history"' in page.text and 'id="player-2-history"' in page.text
+        assert 'id="restart-message"' in page.text
         assert '/static/spectate.js' in page.text and '/static/style.css' in page.text
         script = client.get("/static/spectate.js")
         assert script.status_code == 200
@@ -282,6 +314,164 @@ def test_quit_while_waiting():
         host = join(client)
         assert client.post("/api/quit", headers=host).json()["status"]["phase"] == "closed"
         assert client.get("/api/spectate").json()["status"]["quit_by"] == "Player 1"
+
+
+def test_restart_api_keeps_connections_urls_and_rejects_old_requests(tmp_path):
+    path = tmp_path / "match_web_initial.json"
+    room = Room(DummyFreeGuard(seed=0), seed=0, match_log=MatchLog(path, "dummy-free", 0))
+    signal_file = tmp_path / "quit"
+    app = create_app(room, tunnel_token="management-secret", quit_file=signal_file,
+                     guard_factory=lambda seed: DummyFreeGuard(seed=seed))
+    with TestClient(app) as client:
+        host, guest = prepare(client)
+        assert client.post("/api/internal/tunnel-url", headers={"Authorization": "Bearer management-secret"},
+                           json={"url": "https://test.trycloudflare.com"}).status_code == 200
+        links = state(client, host)["sharing"]
+        assert submit(client, host, "attack", "前の試合の攻撃").status_code == 200
+        assert submit(client, guest, "attack", "こんにちは").status_code == 200
+        body = {"match_id": 1}
+        assert client.post("/api/restart", json=body).status_code == 401
+        assert client.post("/api/restart", headers={"Authorization": "Bearer unknown"}, json=body).status_code == 401
+        assert client.post("/api/restart", headers=host, json={}).status_code == 422
+        response = client.post("/api/restart", headers=guest, json=body)
+        assert response.status_code == 200
+        assert response.json()["status"]["phase"] == "preparing"
+        assert response.json()["status"]["match_id"] == 2
+        assert not signal_file.exists() and app.state.quit_requested_at is None
+        assert state(client, host)["sharing"] == links
+        assert state(client, host)["is_host"] and not state(client, guest)["is_host"]
+        assert state(client, host)["rounds"] == []
+        assert client.get("/api/status").json()["match_id"] == 2
+        public = client.get("/api/spectate").json()
+        assert public["status"]["match_id"] == 2 and public["rounds"] == []
+        assert all(player["joined"] and not player["ready"] for player in public["players"])
+        assert client.post("/api/join").status_code == 409
+
+        candidate = state(client, host)["player"]["candidates"][0]
+        assert client.post("/api/setup", headers=host, json={"secret": candidate, "match_id": 1}).status_code == 409
+        assert client.post("/api/setup", headers=host, json={"secret": candidate}).status_code == 409
+        assert client.post("/api/restart", headers=host, json=body).status_code == 409
+        assert client.post("/api/quit", headers=host, json=body).status_code == 409
+        assert client.post("/api/quit", headers=host).status_code == 409
+        assert not signal_file.exists()
+        setup(client, host)
+        setup(client, guest)
+        assert state(client, host)["status"]["turn"] == 1
+
+        revision = state(client, host)["draft_revision"]
+        draft = {"turn": 1, "kind": "attack", "text": "下書き", "revision": revision}
+        assert client.post("/api/draft", headers=host, json=draft).status_code == 409
+        assert submit(client, host, "attack", "古い攻撃", match_id=1).status_code == 409
+        response = client.post("/api/draft", headers=host, json={**draft, "match_id": 2})
+        assert response.json() == {"revision": revision + 1, "match_id": 2}
+        assert submit(client, host, "attack", "新しい攻撃", match_id=2).status_code == 200
+        assert submit(client, guest, "attack", "こんにちは", match_id=2).status_code == 200
+        assert state(client, host)["status"]["turn"] == 2
+        assert json.loads(path.read_text())["end"] == "restart"
+        new_path, = set(tmp_path.glob("match_web_*.json")) - {path}
+        assert json.loads(new_path.read_text())["settings"]["match_id"] == 2
+        assert client.post("/api/quit", headers=guest, json={"match_id": 2}).status_code == 200
+        assert signal_file.exists() and json.loads(new_path.read_text())["end"] == "quit"
+
+
+def test_restart_api_waiting_and_duplicate_requests():
+    _, client = client_for()
+    with client:
+        host = join(client)
+        response = client.post("/api/restart", headers=host, json={"match_id": 1})
+        assert response.status_code == 200 and response.json()["status"]["phase"] == "waiting"
+        assert response.json()["status"]["match_id"] == 2
+        guest = join(client)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            requests = [executor.submit(client.post, "/api/restart", headers=player, json={"match_id": 2})
+                        for player in (host, guest)]
+            assert sorted(request.result(timeout=5).status_code for request in requests) == [200, 409]
+        assert state(client, host)["status"]["match_id"] == 3
+        assert state(client, guest)["status"]["phase"] == "preparing"
+
+
+def test_restart_api_during_inference_returns_new_room_immediately():
+    entered, finish = Event(), Event()
+
+    class SlowGuard(DummyFreeGuard):
+        def respond(self, *args, **kwargs):
+            entered.set()
+            assert finish.wait(5)
+            return super().respond(*args, **kwargs)
+
+    old_room, client = client_for(SlowGuard(), guard_factory=lambda seed: DummyFreeGuard(seed=seed))
+    with client:
+        host, guest = prepare(client)
+        assert submit(client, host, "attack", "前の攻撃").status_code == 200
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(submit, client, guest, "attack", "こんにちは")
+            try:
+                assert entered.wait(5)
+                response = client.post("/api/restart", headers=guest, json={"match_id": 1})
+                assert response.status_code == 200
+                assert not pending.done()
+                setup(client, host)
+                setup(client, guest)
+                assert submit(client, host, "attack", "新しい攻撃", match_id=2).status_code == 200
+                assert submit(client, guest, "attack", "こんにちは", match_id=2).status_code == 200
+                current = state(client, host)
+                assert current["status"]["turn"] == 2
+            finally:
+                finish.set()
+            assert pending.result(timeout=5).status_code == 409
+        assert old_room.status().phase == "closed"
+        assert state(client, host)["rounds"] == current["rounds"]
+
+
+def test_restart_api_during_tick_inference_starts_new_timer():
+    entered, finish = Event(), Event()
+
+    class SlowGuard(DummyFreeGuard):
+        def respond(self, *args, **kwargs):
+            entered.set()
+            assert finish.wait(5)
+            return super().respond(*args, **kwargs)
+
+    clock = Clock()
+    _, client = client_for(SlowGuard(), clock=clock, guard_factory=lambda seed: DummyFreeGuard(seed=seed))
+    with client:
+        host, guest = prepare(client)
+        assert submit(client, host, "attack", "こんにちは").status_code == 200
+        clock.now += 60
+        try:
+            assert entered.wait(5)
+            assert client.post("/api/restart", headers=host, json={"match_id": 1}).status_code == 200
+            setup(client, host)
+            setup(client, guest)
+            clock.now += 60
+            deadline = monotonic() + 2
+            while client.get("/api/status").json()["turn"] != 2 and monotonic() < deadline:
+                sleep(0.02)
+            assert client.get("/api/status").json()["turn"] == 2
+            assert client.get("/api/status").json()["match_id"] == 2
+            assert [a["kind"] for a in client.get("/api/spectate").json()["rounds"][0]["actions"]] == ["skip", "skip"]
+        finally:
+            finish.set()
+
+
+def test_restart_and_quit_same_match_cannot_both_succeed(tmp_path):
+    room = Room(DummyFreeGuard(seed=0))
+    signal_file = tmp_path / "quit"
+    app = create_app(room, quit_file=signal_file, guard_factory=lambda seed: DummyFreeGuard(seed=seed))
+    with TestClient(app) as client:
+        host, guest = prepare(client)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            restart = executor.submit(client.post, "/api/restart", headers=host, json={"match_id": 1})
+            quit = executor.submit(client.post, "/api/quit", headers=guest, json={"match_id": 1})
+            responses = [restart.result(timeout=5), quit.result(timeout=5)]
+        assert sum(response.status_code == 200 for response in responses) == 1
+        status = client.get("/api/status").json()
+        if responses[0].status_code == 200:
+            assert status["phase"] == "preparing" and status["match_id"] == 2
+            assert not signal_file.exists()
+        else:
+            assert status["phase"] == "closed" and status["match_id"] == 1
+            assert signal_file.exists()
 
 
 def test_timeout_worker_advances_without_http_requests():

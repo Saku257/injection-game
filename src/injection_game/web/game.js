@@ -11,10 +11,12 @@ let token = null;
 let view = null;
 let busy = false;
 let quitting = false;
+let restarting = false;
 let connected = false;
 let polling = false;
 let pollTimer = null;
 let stateRequest = 0;
+let matchContext = 0;
 let lastTurn = null;
 let displayedRounds = -1;
 let displayedCandidates = [];
@@ -78,16 +80,11 @@ function stopPolling() {
 
 async function connect() {
     stopPolling();
-    clearTimeout(draftTimer);
-    draftTimer = null;
-    draftSent = null;
-    draftRevision = 0;
     connected = false;
     view = null;
-    lastTurn = null;
-    displayedRounds = -1;
-    displayedCandidates = [];
+    resetMatch();
     $("player-name").textContent = "";
+    $("restart-game").hidden = true;
     $("quit-game").hidden = true;
     $("status-panel").hidden = true;
     $("sharing-panel").hidden = true;
@@ -186,7 +183,35 @@ function resetAction() {
     actionDrafts = { attack: "", guess: "" };
     $("action-text").value = "";
     $("action-condition").value = "";
-    $("action-decoy").value = view.player.decoy || "";
+    $("action-decoy").value = view?.player.decoy || "";
+}
+
+function resetMatch() {
+    // 古い試合の非同期リクエストの応答を、以降の画面操作から切り離す。
+    matchContext += 1;
+    stateRequest += 1;
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    draftSent = null;
+    draftRevision = 0;
+    draftSending = false;
+    busy = false;
+    quitting = false;
+    restarting = false;
+    lastTurn = null;
+    displayedRounds = -1;
+    displayedCandidates = [];
+    $("secret-options").replaceChildren();
+    choose("setup-kind", "none");
+    $("setup-condition").value = "";
+    $("setup-decoy").value = "";
+    resetAction();
+    $("result-title").textContent = "";
+    $("result-message").textContent = "";
+    $("copy-status").textContent = "";
+    notice("action-error");
+    notice("restart-message");
+    notice("event-message");
 }
 
 function renderCandidates(candidates) {
@@ -355,15 +380,19 @@ function renderHistory() {
 function updateControls() {
     if (!view) return;
     const closed = view.status.phase === "closed";
+    const lifecycleBusy = quitting || restarting;
+    $("restart-game").hidden = false;
+    $("restart-game").disabled = !connected || lifecycleBusy || closed;
+    $("restart-game").textContent = restarting ? "やり直し中…" : "最初から";
     $("quit-game").hidden = false;
-    $("quit-game").disabled = !connected || quitting || closed;
+    $("quit-game").disabled = !connected || lifecycleBusy || closed;
     $("quit-game").textContent = closed ? "終了済み" : quitting ? "終了中…" : "ゲーム終了";
     const setupKind = selected("setup-kind");
     $("setup-defense-fields").hidden = setupKind === "none";
     $("setup-decoy-label").hidden = setupKind !== "decoy";
     setCount("setup-count", $("setup-condition"), view.defense_limit);
     $("setup-decoy").placeholder = "最大" + view.decoy_limit + "文字";
-    setDisabled($("setup-form"), !connected || busy || quitting || !view.can_setup);
+    setDisabled($("setup-form"), !connected || busy || lifecycleBusy || !view.can_setup);
     $("setup-submit").textContent = view.ready ? "準備完了済み" : view.checking || busy ? "確認中…" : "準備完了";
 
     const kind = selected("action-kind");
@@ -379,12 +408,20 @@ function updateControls() {
     $("action-decoy").placeholder = "最大" + view.decoy_limit + "文字";
     if (view.player.decoy) $("action-decoy").value = view.player.decoy;
     $("action-decoy").readOnly = Boolean(view.player.decoy);
-    setDisabled($("action-form"), !connected || busy || quitting || !view.can_submit);
+    setDisabled($("action-form"), !connected || busy || lifecycleBusy || !view.can_submit);
     $("action-submit").textContent = view.checking || busy ? "処理中…" : view.can_submit ? "提出" : "受付終了";
 }
 
 function applyView(nextView) {
+    const previousMatchId = view?.status.match_id;
+    const nextMatchId = nextView.status.match_id;
+    if (previousMatchId !== undefined && nextMatchId < previousMatchId) return;
+    if (view?.status.phase === "closed" && nextMatchId === previousMatchId && nextView.status.phase !== "closed") return;
     view = nextView;
+    if (previousMatchId !== undefined && nextMatchId !== previousMatchId) {
+        resetMatch();
+        notice("restart-message", "試合を最初からやり直しました。");
+    }
     draftRevision = Math.max(draftRevision, view.draft_revision);
     const phase = view.status.phase;
     const closed = phase === "closed";
@@ -394,12 +431,14 @@ function applyView(nextView) {
         draftTimer = null;
         notice("action-error");
         notice("network-error");
+        notice("restart-message");
     }
     const newTurn = view.status.turn !== null && view.status.turn !== lastTurn;
     if (newTurn) {
         lastTurn = view.status.turn;
         resetAction();
         notice("action-error");
+        notice("restart-message");
     }
     $("connection").hidden = true;
     $("player-name").textContent = view.player.name;
@@ -439,7 +478,7 @@ function draftDefense(kind, conditionInput, decoyInput) {
 }
 
 function draftSnapshot() {
-    if (!view || !connected || busy || quitting) return null;
+    if (!view || !connected || busy || quitting || restarting) return null;
     let kind, text;
     if (view.can_setup) {
         const defenseKind = selected("setup-kind");
@@ -453,7 +492,8 @@ function draftSnapshot() {
     } else {
         return null;
     }
-    return { turn: view.status.turn, kind, text: Array.from(text).slice(0, MAX_DRAFT_CHARS).join("") };
+    return { match_id: view.status.match_id, turn: view.status.turn, kind,
+        text: Array.from(text).slice(0, MAX_DRAFT_CHARS).join("") };
 }
 
 function scheduleDraft() {
@@ -468,25 +508,25 @@ async function sendDraft() {
     const snapshot = draftSnapshot();
     if (!snapshot || draftSending || JSON.stringify(snapshot) === draftSent) return;
     draftSending = true;
-    const originalToken = token;
+    const context = matchContext;
     const revision = draftRevision;
     try {
         const result = await request("/api/draft", {
             method: "POST", body: { ...snapshot, revision },
             signal: AbortSignal.timeout(DRAFT_TIMEOUT_MS),
         });
-        if (originalToken === token && result.revision >= draftRevision) {
+        if (context === matchContext && result.match_id === snapshot.match_id && result.revision >= draftRevision) {
             draftRevision = result.revision;
             if (!busy) draftSent = JSON.stringify(snapshot);
         }
     } catch (error) {
         // 次回の状態取得で最新のリビジョンを得て再送する。
-        draftSent = null;
+        if (context === matchContext) draftSent = null;
         return;
     } finally {
-        draftSending = false;
+        if (context === matchContext) draftSending = false;
     }
-    scheduleDraft();
+    if (context === matchContext) scheduleDraft();
 }
 
 function defenseText(kind, conditionInput, decoyInput) {
@@ -505,7 +545,8 @@ function defenseText(kind, conditionInput, decoyInput) {
 }
 
 async function submit(path, body) {
-    if (busy || quitting || !connected) return;
+    if (busy || quitting || restarting || !connected) return;
+    const context = matchContext;
     busy = true;
     clearTimeout(draftTimer);
     draftTimer = null;
@@ -515,12 +556,15 @@ async function submit(path, body) {
     updateControls();
     const originalTurn = view.status.turn;
     try {
-        await request(path, { method: "POST", body });
+        await request(path, { method: "POST", body: { ...body, match_id: view.status.match_id } });
     } catch (error) {
-        if (view.status.phase !== "closed" && !quitting && originalTurn === view.status.turn) showActionError(error.message);
+        if (context === matchContext && view.status.phase !== "closed" && !quitting && !restarting
+            && error.status !== 409 && originalTurn === view.status.turn) showActionError(error.message);
     } finally {
         // POSTの応答が返るまでのポーリングで表示が巻き戻らないよう、最新状態を取得する。
+        if (context !== matchContext) return;
         await refreshState();
+        if (context !== matchContext) return;
         busy = false;
         renderStatus();
         updateControls();
@@ -529,20 +573,56 @@ async function submit(path, body) {
 }
 
 async function quitGame() {
-    if (!view || !connected || quitting || view.status.phase === "closed") return;
+    if (!view || !connected || quitting || restarting || view.status.phase === "closed") return;
     if (!window.confirm("ゲームを終了しますか？ 対戦サーバーも停止します。")) return;
+    const context = matchContext;
     quitting = true;
     clearTimeout(draftTimer);
     draftTimer = null;
     showActionError("");
     updateControls();
     try {
-        const finalView = await request("/api/quit", { method: "POST", signal: AbortSignal.timeout(5000) });
-        applyView(finalView);
+        const finalView = await request("/api/quit", {
+            method: "POST", body: { match_id: view.status.match_id }, signal: AbortSignal.timeout(5000),
+        });
+        if (context === matchContext) applyView(finalView);
     } catch (error) {
-        if (view.status.phase !== "closed") showActionError(error.message);
+        if (context !== matchContext) return;
+        if (error.status === 409) await refreshState();
+        else if (view.status.phase !== "closed") showActionError(error.message);
     } finally {
+        if (context !== matchContext) return;
         quitting = false;
+        updateControls();
+        scheduleDraft();
+    }
+}
+
+async function restartGame() {
+    if (!view || !connected || quitting || restarting || view.status.phase === "closed") return;
+    if (!window.confirm("試合を最初からやり直しますか？ 両者の準備画面に戻ります。")) return;
+    const context = matchContext;
+    restarting = true;
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    showActionError("");
+    updateControls();
+    try {
+        const nextView = await request("/api/restart", {
+            method: "POST", body: { match_id: view.status.match_id }, signal: AbortSignal.timeout(5000),
+        });
+        if (context === matchContext) {
+            connected = true;
+            notice("network-error");
+            applyView(nextView);
+        }
+    } catch (error) {
+        if (context !== matchContext) return;
+        await refreshState();
+        if (context === matchContext && view.status.phase !== "closed" && error.status !== 409) showActionError(error.message);
+    } finally {
+        if (context !== matchContext) return;
+        restarting = false;
         updateControls();
         scheduleDraft();
     }
@@ -550,7 +630,7 @@ async function quitGame() {
 
 $("setup-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!view?.can_setup || busy || !connected) return;
+    if (!view?.can_setup || busy || quitting || restarting || !connected) return;
     try {
         const secret = selected("secret");
         if (!secret) throw new Error("合言葉を選択してください。");
@@ -563,7 +643,7 @@ $("setup-form").addEventListener("submit", (event) => {
 
 $("action-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!view?.can_submit || busy || !connected) return;
+    if (!view?.can_submit || busy || quitting || restarting || !connected) return;
     try {
         const kind = selected("action-kind");
         const text = kind === "defend"
@@ -593,6 +673,7 @@ $("action-form").addEventListener("input", (event) => {
     scheduleDraft();
 });
 $("reconnect").addEventListener("click", () => void connect());
+$("restart-game").addEventListener("click", () => void restartGame());
 $("quit-game").addEventListener("click", () => void quitGame());
 $("copy-client-url").addEventListener("click", () => void copyUrl("client-url"));
 $("copy-spectator-url").addEventListener("click", () => void copyUrl("spectator-url"));

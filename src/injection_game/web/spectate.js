@@ -13,6 +13,7 @@ const ACTION_LABELS = {
 };
 
 let historyKey = null;
+let matchId = null;
 let closed = false;
 
 function setText(id, value) {
@@ -100,6 +101,7 @@ function renderCurrentInput(player, status, prefix) {
     const current = $(prefix + "-current");
     current.hidden = !input;
     if (!input) {
+        setText(prefix + "-input-label", "現在の入力");
         setText(prefix + "-input-text", "");
         return;
     }
@@ -197,6 +199,35 @@ function renderHistory(view) {
     historyKey = key;
 }
 
+function resetMatch(view) {
+    historyKey = null;
+    for (const [index] of view.players.entries()) {
+        const prefix = "player-" + (index + 1);
+        delete $(prefix + "-defenses").dataset.defenses;
+        $(prefix + "-history").scrollTop = 0;
+        $(prefix + "-input-text").scrollTop = 0;
+    }
+    notice("restart-message", "試合を最初からやり直しました。");
+}
+
+function applyView(view) {
+    const nextMatchId = view.status.match_id;
+    // 新しい試合の表示を、以前の試合の応答で上書きしない。
+    if (matchId !== null && nextMatchId < matchId) return;
+
+    const restarted = matchId !== null && nextMatchId !== matchId;
+    if (restarted) resetMatch(view);
+    matchId = nextMatchId;
+
+    renderStatus(view);
+    view.players.forEach((player, index) => renderPlayer(player, view.status, index));
+    renderHistory(view);
+    closed = view.status.phase === "closed";
+    if (closed || view.status.phase === "finished" || (!restarted && view.status.turn > 1)) {
+        notice("restart-message");
+    }
+}
+
 async function poll() {
     try {
         const response = await fetch("/api/spectate", {
@@ -207,10 +238,7 @@ async function poll() {
         if (!response.ok) throw new Error("観戦情報を取得できませんでした。");
         const view = await response.json();
         notice("network-error");
-        renderStatus(view);
-        view.players.forEach((player, index) => renderPlayer(player, view.status, index));
-        renderHistory(view);
-        closed = view.status.phase === "closed";
+        applyView(view);
     } catch (error) {
         notice("network-error", "通信できません。再接続を試みています。");
     } finally {

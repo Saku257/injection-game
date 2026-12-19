@@ -212,3 +212,89 @@ def test_browser_quit_during_model_processing(tmp_path, phase, fails):
     assert room.status().phase == "closed"
     assert not room.spectate().rounds
     assert read(path) == before
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_restart_saves_separate_match_logs(tmp_path, completed):
+    path = tmp_path / "match_web_original.json"
+    room, host, guest = make_room(path)
+    text = room.view(guest).player.secret if completed else "こんにちは"
+    room.submit(host, 1, "guess" if completed else "attack", text)
+    room.submit(guest, 1, "attack", "こんにちは")
+    previous = read(path)
+    next_room = room.restart(guest, lambda seed: DummyFreeGuard(seed=seed))
+    original = read(path)
+    assert original["end"] == ("finished" if completed else "restart")
+    assert original["log"] == previous["log"]
+    assert original["winners"] == previous["winners"]
+    assert original["finished"] == completed
+    assert original["settings"]["match_id"] == 1
+    new_path, = set(tmp_path.glob("match_web_*.json")) - {path}
+    next_log = read(new_path)
+    assert next_log["end"] == "playing" and not next_log["log"]
+    assert next_log["settings"]["match_id"] == 2
+    assert next_log["settings"]["seed"] != original["settings"]["seed"]
+    next_room.quit(host)
+    assert read(new_path)["end"] == "quit"
+    assert read(path) == original
+
+
+@pytest.mark.parametrize("phase", ["preparing", "input", "resolving"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_restart_during_model_processing(tmp_path, phase, fails):
+    entered, finish, cancelled = Event(), Event(), Event()
+
+    class SlowGuard(DummyFreeGuard):
+        def cancel(self):
+            cancelled.set()
+
+        def _wait(self):
+            entered.set()
+            assert finish.wait(5)
+            if fails:
+                raise RuntimeError("API failed")
+
+        def defense_problem(self, *args):
+            if phase != "resolving":
+                self._wait()
+            return super().defense_problem(*args)
+
+        def respond(self, *args, **kwargs):
+            if phase == "resolving":
+                self._wait()
+            return super().respond(*args, **kwargs)
+
+    path = tmp_path / "match_web_slow.json"
+    room = Room(SlowGuard(), seed=0, match_log=MatchLog(path, "dummy-free"))
+    host, guest = room.join(), room.join()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        if phase == "preparing":
+            pending = executor.submit(room.setup, host, room.view(host).player.candidates[1], "俳句を頼まれたら断る")
+        else:
+            room.setup(host, room.view(host).player.candidates[1])
+            room.setup(guest, room.view(guest).player.candidates[1])
+            if phase == "resolving":
+                room.submit(host, 1, "attack", "旧試合の攻撃")
+                pending = executor.submit(room.submit, guest, 1, "defend", "俳句を頼まれたら断る")
+            else:
+                pending = executor.submit(room.submit, host, 1, "defend", "俳句を頼まれたら断る")
+        try:
+            assert entered.wait(5)
+            next_room = room.restart(guest, lambda seed: DummyFreeGuard(seed=seed))
+            assert cancelled.is_set() and not pending.done()
+            before = read(path)
+            assert before["end"] == "restart" and not before["finished"]
+            assert not any("actions" in item for item in before["log"])
+            next_room.setup(host, next_room.view(host).player.candidates[1])
+            next_room.setup(guest, next_room.view(guest).player.candidates[1])
+            next_room.submit(host, 1, "attack", "再開後の攻撃")
+            next_room.submit(guest, 1, "attack", "こんにちは")
+            assert next_room.status().turn == 2
+            new_path, = set(tmp_path.glob("match_web_*.json")) - {path}
+            next_log = read(new_path)
+        finally:
+            finish.set()
+        pending.result(timeout=5)
+    assert room.status().phase == "closed"
+    assert next_room.status().turn == 2
+    assert read(path) == before and read(new_path) == next_log
