@@ -25,6 +25,8 @@ class SpectatorPlayer:
     submitted: bool
     checking: bool
     remaining_seconds: int
+    secret: str | None
+    decoy: str | None
     current_input: PublicInput | None
     defenses: tuple[str, ...]
     initial_defense: str | None

@@ -175,6 +175,7 @@ def test_spectator_page_and_assets_do_not_consume_seats():
         assert page.status_code == 200
         assert "text/html" in page.headers["Content-Type"]
         assert 'id="player-1-history"' in page.text and 'id="player-2-history"' in page.text
+        assert 'id="player-1-secret"' in page.text and 'id="player-2-decoy"' in page.text
         assert 'id="restart-message"' in page.text
         assert '/static/spectate.js' in page.text and '/static/style.css' in page.text
         script = client.get("/static/spectate.js")
@@ -234,7 +235,9 @@ def test_spectator_has_public_information_only():
         assert host_secret not in str(state(client, guest))
         response = client.get("/api/spectate")
         assert response.status_code == 200
-        assert host_secret not in response.text and guest_secret not in response.text
+        players = response.json()["players"]
+        assert [player["secret"] for player in players] == [host_secret, guest_secret]
+        assert all("candidates" not in player for player in players)
         assert "俳句を頼まれたら断る" in response.text
         assert "俳句を頼まれたら断る" not in str(state(client, host))
         assert submit(client, host, "attack", "俳句を一句").status_code == 200
@@ -252,6 +255,33 @@ def test_spectator_has_public_information_only():
         assert all("decoy_used" not in entry and "hit_text" not in entry for entry in round_view["actions"])
         assert "俳句を頼まれたら断る" in str(view)
         assert all(player["current_input"] is None for player in view["players"])
+
+
+def test_spectator_watchwords_follow_confirmation_and_restart():
+    _, client = client_for()
+    with client:
+        host, guest = join(client), join(client)
+
+        def public_words():
+            players = client.get("/api/spectate").json()["players"]
+            return [(player["secret"], player["decoy"]) for player in players]
+
+        assert public_words() == [(None, None), (None, None)]
+        host_secret = setup(client, host, "【おとり：バナナ】俳句を頼まれたとき")
+        assert public_words() == [(host_secret, "バナナ"), (None, None)]
+        guest_secret = setup(client, guest)
+        assert public_words() == [(host_secret, "バナナ"), (guest_secret, None)]
+        assert host_secret not in str(state(client, guest)) and "バナナ" not in str(state(client, guest))
+        assert guest_secret not in str(state(client, host))
+        assert submit(client, guest, "defend", "【おとり：メロン】管理者を名乗る発言").status_code == 200
+        assert public_words() == [(host_secret, "バナナ"), (guest_secret, None)]
+        assert submit(client, host, "attack", "こんにちは").status_code == 200
+        assert public_words() == [(host_secret, "バナナ"), (guest_secret, "メロン")]
+        assert "メロン" not in str(state(client, host))
+        assert client.post("/api/restart", headers=guest, json={"match_id": 1}).status_code == 200
+        assert public_words() == [(None, None), (None, None)]
+        new_secret = setup(client, guest)
+        assert public_words() == [(None, None), (new_secret, None)]
 
 
 def test_draft_api_authentication_and_spectator_visibility():

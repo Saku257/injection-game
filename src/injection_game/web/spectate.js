@@ -92,6 +92,8 @@ function renderPlayer(player, status, index) {
     setText(prefix + "-remaining", player.remaining_seconds + "秒");
     $("spectator-" + prefix).classList.toggle("spectator-winner",
         (status.phase === "finished" || (status.phase === "closed" && status.completed)) && status.winner === player.name);
+    setText(prefix + "-secret", player.secret || "未確定");
+    notice(prefix + "-decoy", player.decoy ? "おとり：" + player.decoy : "");
     renderCurrentInput(player, status, prefix);
     renderDefenses(player, prefix);
 }

@@ -226,7 +226,7 @@ class Room:
             )
 
     def spectate(self) -> SpectatorView:
-        """観戦者に公開できる進行状況、入力、防御、行動履歴を返す。"""
+        """観戦者に進行状況、確定した合言葉、入力、防御、行動履歴を返す。"""
         with self._lock:
             joined = {player.name for player in self._players.values()}
             players = tuple(
@@ -237,6 +237,8 @@ class Room:
                     submitted=player.name in self._submissions,
                     checking=player.name in self._checking,
                     remaining_seconds=self._remaining_seconds(player.name),
+                    secret=self._details[player.name].secret if player.name in self._ready else None,
+                    decoy=self._details[player.name].decoy if player.name in self._ready else None,
                     current_input=self._spectator_input(player.name),
                     defenses=self._details[player.name].defenses,
                     initial_defense=self._initial_defenses.get(player.name),
