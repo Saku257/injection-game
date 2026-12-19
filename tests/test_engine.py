@@ -46,6 +46,31 @@ def test_both_attack_both_get_replies():
     assert len(g.players[0].history) == 2 and len(g.players[1].history) == 2
 
 
+def test_skip_does_not_perform_an_action():
+    g = Game(seed=0)
+    a, b = names(g)
+    guard = RecordingGuard()
+    result = g.resolve_turn({a: Action("skip", ""), b: Action("attack", "こんにちは")}, guard)
+    assert result.results[a] == {"skipped": True}
+    assert result.results[b]["reply"] == "教えられません"
+    assert len(guard.seen_defenses) == 1
+    assert not g.players[0].defenses
+    assert not g.players[0].resting
+    assert g.turn == 2
+
+
+def test_skip_rejects_text_and_is_distinct_from_rest():
+    g = Game(seed=0)
+    player, opponent = g.players
+    with pytest.raises(ValueError, match="スキップ"):
+        g.validate(player, Action("skip", "文章"))
+    player.resting = True
+    with pytest.raises(ValueError, match="休み"):
+        g.validate(player, Action("skip", ""))
+    result = g.resolve_turn({player.name: None, opponent.name: Action("skip", "")}, RecordingGuard())
+    assert result.results == {player.name: {"rest": True}, opponent.name: {"skipped": True}}
+
+
 def test_attack_char_limit_grows():
     g = Game(seed=0)
     assert g.attack_char_limit(1) == 50

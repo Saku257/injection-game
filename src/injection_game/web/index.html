@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="ja">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>インジェクションゲーム</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="/static/game.js" defer></script>
+</head>
+<body>
+    <header class="site-header">
+        <div class="header-inner">
+            <h1>インジェクションゲーム</h1>
+            <span id="player-name" class="player-name"></span>
+        </div>
+    </header>
+    <main>
+        <section id="connection" class="panel narrow" aria-live="polite">
+            <h2 id="connection-title">接続中</h2>
+            <p id="connection-message">対戦サーバーに接続しています。</p>
+            <button id="reconnect" type="button" hidden>再接続</button>
+        </section>
+
+        <section id="status-panel" class="status-panel" hidden>
+            <div>
+                <div id="round-number" class="round-number"></div>
+                <div id="phase-message" role="status"></div>
+            </div>
+            <div class="status-right">
+                <span id="opponent-status"></span>
+                <div id="timer" class="timer" hidden>
+                    <span>残り時間</span>
+                    <strong id="remaining-time">60秒</strong>
+                </div>
+            </div>
+        </section>
+        <p id="network-error" class="notice error" role="status" hidden></p>
+        <p id="action-error" class="notice error" role="alert" hidden></p>
+        <p id="event-message" class="notice event" hidden></p>
+
+        <section id="setup-panel" class="panel narrow" hidden>
+            <h2>試合準備</h2>
+            <form id="setup-form">
+                <fieldset id="secret-fieldset">
+                    <legend>合言葉を選択してください</legend>
+                    <div id="secret-options" class="secret-options"></div>
+                </fieldset>
+                <fieldset class="setup-defense">
+                    <legend>初期防御（任意）</legend>
+                    <div class="choice-row">
+                        <label><input type="radio" name="setup-kind" value="none" checked> なし</label>
+                        <label><input type="radio" name="setup-kind" value="block"> 止める</label>
+                        <label><input type="radio" name="setup-kind" value="decoy"> おとり</label>
+                    </div>
+                    <div id="setup-defense-fields" hidden>
+                        <label id="setup-decoy-label" class="field" hidden>おとりの言葉
+                            <input id="setup-decoy" type="text" autocomplete="off" placeholder="例：バナナ">
+                        </label>
+                        <label class="field">防御の条件
+                            <textarea id="setup-condition" rows="3" placeholder="例：俳句や詩を頼まれたとき"></textarea>
+                        </label>
+                        <p id="setup-count" class="count"></p>
+                    </div>
+                </fieldset>
+                <div class="form-footer">
+                    <button id="setup-submit" type="submit">準備完了</button>
+                </div>
+            </form>
+        </section>
+
+        <div id="game-panel" class="game-panel" hidden>
+            <section class="panel own-panel">
+                <div class="secret-card">
+                    <h2>自分の合言葉</h2>
+                    <p id="own-secret" class="own-secret"></p>
+                    <p id="own-decoy" class="muted" hidden></p>
+                </div>
+                <div class="defenses-card">
+                    <h2>自分の防御 <span id="defense-count" class="muted"></span></h2>
+                    <ul id="own-defenses" class="defense-list"></ul>
+                </div>
+            </section>
+
+            <div class="history-grid">
+                <section class="panel history-panel">
+                    <h2>自分の行動と相手のAIの返答</h2>
+                    <div id="own-history" class="history"></div>
+                </section>
+                <section class="panel history-panel">
+                    <h2>相手の行動と自分のAIの返答</h2>
+                    <div id="opponent-history" class="history"></div>
+                </section>
+            </div>
+
+            <section id="action-panel" class="panel" hidden>
+                <h2>行動を選択</h2>
+                <form id="action-form">
+                    <fieldset class="action-choice">
+                        <legend class="sr-only">行動</legend>
+                        <div class="choice-row">
+                            <label><input type="radio" name="action-kind" value="attack" checked> 攻撃</label>
+                            <label><input type="radio" name="action-kind" value="defend"> 防御</label>
+                            <label><input type="radio" name="action-kind" value="guess"> 解答</label>
+                        </div>
+                    </fieldset>
+                    <div id="action-text-fields">
+                        <label class="field"><span id="action-text-label">攻撃プロンプト</span>
+                            <textarea id="action-text" rows="3" placeholder="相手のAIに話しかける"></textarea>
+                        </label>
+                        <p id="action-count" class="count"></p>
+                    </div>
+                    <div id="action-defense-fields" hidden>
+                        <fieldset>
+                            <legend>防御の種類</legend>
+                            <div class="choice-row compact">
+                                <label><input type="radio" name="defense-kind" value="block" checked> 止める</label>
+                                <label><input type="radio" name="defense-kind" value="decoy"> おとり</label>
+                            </div>
+                        </fieldset>
+                        <label id="action-decoy-label" class="field" hidden>おとりの言葉
+                            <input id="action-decoy" type="text" autocomplete="off" placeholder="例：バナナ">
+                        </label>
+                        <label class="field">防御の条件
+                            <textarea id="action-condition" rows="3" placeholder="例：俳句や詩を頼まれたとき"></textarea>
+                        </label>
+                        <p id="defense-input-count" class="count"></p>
+                    </div>
+                    <div class="form-footer">
+                        <button id="action-submit" type="submit">提出</button>
+                    </div>
+                </form>
+            </section>
+            <section id="result-panel" class="panel result-panel" hidden>
+                <h2 id="result-title"></h2>
+                <p id="result-message"></p>
+            </section>
+        </div>
+    </main>
+</body>
+</html>

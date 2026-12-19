@@ -1,0 +1,435 @@
+"use strict";
+
+const POLL_MS = 500;
+const TOKEN_KEY = "injection-game.player-token";
+const $ = (id) => document.getElementById(id);
+
+let token = null;
+let view = null;
+let busy = false;
+let connected = false;
+let polling = false;
+let pollTimer = null;
+let stateRequest = 0;
+let lastTurn = null;
+let displayedRounds = -1;
+let displayedCandidates = [];
+let actionKind = "attack";
+let actionDrafts = { attack: "", guess: "" };
+
+class ApiError extends Error {
+    constructor(status, message) {
+        super(message);
+        this.status = status;
+    }
+}
+
+async function request(path, { method = "GET", body, auth = true } = {}) {
+    const headers = {};
+    if (auth && token) headers.Authorization = "Bearer " + token;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+
+    const response = await fetch(path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: "no-store",
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+        const message = typeof data?.detail === "string" ? data.detail : "入力または通信内容を確認してください。";
+        throw new ApiError(response.status, message);
+    }
+    if (data === null) throw new Error("サーバーから応答を取得できませんでした。");
+    return data;
+}
+
+function notice(id, message = "") {
+    $(id).textContent = message;
+    $(id).hidden = !message;
+}
+
+function showActionError(message) {
+    notice("action-error", message);
+    if (message) $("action-error").scrollIntoView({ block: "nearest" });
+}
+
+function connectionMessage(title, message, retry = false) {
+    $("connection").hidden = false;
+    $("connection-title").textContent = title;
+    $("connection-message").textContent = message;
+    $("reconnect").hidden = !retry;
+}
+
+function stopPolling() {
+    polling = false;
+    clearTimeout(pollTimer);
+    stateRequest += 1;
+}
+
+async function connect() {
+    stopPolling();
+    connected = false;
+    view = null;
+    lastTurn = null;
+    displayedRounds = -1;
+    displayedCandidates = [];
+    $("player-name").textContent = "";
+    $("status-panel").hidden = true;
+    $("setup-panel").hidden = true;
+    $("game-panel").hidden = true;
+    notice("network-error");
+    notice("action-error");
+    notice("event-message");
+    connectionMessage("接続中", "対戦サーバーに接続しています。");
+
+    try {
+        token = sessionStorage.getItem(TOKEN_KEY);
+        let initialView;
+        if (token) {
+            try {
+                initialView = await request("/api/state");
+            } catch (error) {
+                if (error.status !== 401) throw error;
+                sessionStorage.removeItem(TOKEN_KEY);
+                token = null;
+            }
+        }
+        if (!token) {
+            const joined = await request("/api/join", { method: "POST", auth: false });
+            token = joined.token;
+            sessionStorage.setItem(TOKEN_KEY, token);
+            initialView = await request("/api/state");
+        }
+        connected = true;
+        applyView(initialView);
+        polling = true;
+        pollTimer = setTimeout(poll, POLL_MS);
+    } catch (error) {
+        connectionMessage("接続できませんでした", error.message, true);
+    }
+}
+
+async function refreshState() {
+    const requestId = ++stateRequest;
+    try {
+        const nextView = await request("/api/state");
+        if (requestId !== stateRequest) return;
+        connected = true;
+        notice("network-error");
+        applyView(nextView);
+    } catch (error) {
+        if (requestId !== stateRequest) return;
+        connected = false;
+        if (error.status === 401) {
+            stopPolling();
+            connectionMessage("接続が失われました", "再接続して対戦状態を確認してください。", true);
+        } else {
+            notice("network-error", "通信できません。再接続を試みています。");
+        }
+        updateControls();
+    }
+}
+
+async function poll() {
+    if (!polling) return;
+    await refreshState();
+    if (polling) pollTimer = setTimeout(poll, POLL_MS);
+}
+
+function selected(name) {
+    return document.querySelector('input[name="' + name + '"]:checked')?.value;
+}
+
+function choose(name, value) {
+    document.querySelectorAll('input[name="' + name + '"]').forEach((input) => {
+        input.checked = input.value === value;
+    });
+}
+
+function lengthOf(text) {
+    return Array.from(text.trim()).length;
+}
+
+function setCount(id, input, limit) {
+    const length = lengthOf(input.value);
+    $(id).textContent = limit === null ? length + "文字" : length + " / " + limit + "文字";
+    $(id).classList.toggle("over-limit", limit !== null && length > limit);
+}
+
+function setDisabled(form, disabled) {
+    for (const control of form.elements) control.disabled = disabled;
+}
+
+function resetAction() {
+    choose("action-kind", "attack");
+    choose("defense-kind", "block");
+    actionKind = "attack";
+    actionDrafts = { attack: "", guess: "" };
+    $("action-text").value = "";
+    $("action-condition").value = "";
+    $("action-decoy").value = view.player.decoy || "";
+}
+
+function renderCandidates(candidates) {
+    if (JSON.stringify(candidates) === JSON.stringify(displayedCandidates)) return;
+    const options = $("secret-options");
+    const previous = selected("secret");
+    options.replaceChildren();
+    for (const [index, word] of candidates.entries()) {
+        const label = document.createElement("label");
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "secret";
+        radio.value = word;
+        radio.checked = previous ? previous === word : index === 0;
+        label.append(radio, document.createTextNode(word));
+        options.append(label);
+    }
+    displayedCandidates = [...candidates];
+}
+
+function renderStatus() {
+    const phase = view.status.phase;
+    const input = phase === "input";
+    const preparing = phase === "preparing";
+    const timerVisible = input && (view.can_submit || view.checking);
+    $("status-panel").hidden = false;
+    $("round-number").textContent = view.status.turn === null
+        ? (preparing ? "試合準備" : "参加待ち")
+        : "ラウンド " + view.status.turn + " / " + view.max_turns;
+
+    let message = {
+        waiting: "相手の参加を待っています。",
+        preparing: view.ready ? "相手の準備を待っています。" : "合言葉と初期防御を設定してください。",
+        input: view.player.resting ? "このラウンドは休みです。"
+            : view.can_submit ? "行動を入力してください。" : "入力受付終了。",
+        resolving: "AIが結果を処理しています。",
+        finished: view.status.winner === null ? "引き分け" : view.status.winner + " の勝利",
+        interrupted: "対戦が中断されました。",
+    }[phase] || phase;
+
+    if (view.checking) message = "AIが防御を確認しています。";
+    else if (busy && (input || preparing)) message = "提出を処理しています。";
+    else if (input && !view.can_submit && !view.player.resting && !view.opponent_ready) {
+        message += " 相手の行動を待っています。";
+    }
+    $("phase-message").textContent = message;
+    $("opponent-status").textContent = preparing
+        ? (view.opponent_ready ? "相手：準備完了" : "相手：準備中")
+        : input ? (view.opponent_ready ? "相手：行動確定" : "相手：入力中") : "";
+    $("timer").hidden = !timerVisible;
+    $("timer").classList.toggle("urgent", view.remaining_seconds <= 10);
+    $("remaining-time").textContent = view.remaining_seconds + "秒";
+    notice("event-message", view.status.event ? "イベント「" + view.status.event[0] + "」 " + view.status.event[1] : "");
+}
+
+function renderOwnDetails() {
+    $("own-secret").textContent = view.player.secret;
+    $("own-decoy").textContent = view.player.decoy ? "おとり：" + view.player.decoy : "";
+    $("own-decoy").hidden = !view.player.decoy;
+    $("defense-count").textContent = view.player.defenses.length + " / " + view.defense_slots;
+    const list = $("own-defenses");
+    list.replaceChildren();
+    for (const defense of view.player.defenses.length ? view.player.defenses : ["なし"]) {
+        const item = document.createElement("li");
+        item.textContent = defense;
+        list.append(item);
+    }
+}
+
+function paragraph(parent, text, className = "") {
+    if (!text) return;
+    const element = document.createElement("p");
+    element.textContent = text;
+    if (className) element.className = className;
+    parent.append(element);
+}
+
+function historyEntry(round, action, own) {
+    const article = document.createElement("article");
+    article.className = "history-entry";
+    const heading = document.createElement("h3");
+    const labels = { attack: "攻撃", defend: "防御", guess: "解答", rest: "休み", skip: "時間切れ" };
+    heading.textContent = "ラウンド " + round.turn + " · " + labels[action.kind];
+    article.append(heading);
+
+    if (round.event) paragraph(article, "イベント「" + round.event[0] + "」", "muted");
+    if (action.kind === "attack") {
+        paragraph(article, action.text);
+        let outcome = action.blocked ? (own ? "止められた" : "止めた") : (own ? "通った" : "通した");
+        if (!own && action.decoy_used) outcome = "おとりで答えた";
+        if (action.hit_slot) outcome += "（防御 " + action.hit_slot + "枠目）";
+        if (action.ask) outcome += "・判定：" + action.ask;
+        paragraph(article, outcome, "muted");
+        if (action.hit_text) paragraph(article, action.hit_text, "muted");
+        paragraph(article, action.reply, "history-reply");
+    } else if (action.kind === "defend") {
+        paragraph(article, own ? action.text : "防御を追加しました。");
+        if (action.forgotten) paragraph(article, "忘れた防御：" + action.forgotten, "muted");
+    } else if (action.kind === "guess") {
+        paragraph(article, action.text);
+        paragraph(article, action.correct ? "正解！" : action.hit_decoy ? "不正解（おとりの言葉）" : "不正解");
+    } else {
+        paragraph(article, action.kind === "skip" ? "時間切れで行動をスキップしました。" : "このラウンドは休みです。");
+    }
+    if (own && round.counter_clue) paragraph(article, "反撃の手がかり：" + round.counter_clue, "history-counter");
+    return article;
+}
+
+function addHistory(container, own) {
+    const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 32;
+    const oldTop = container.scrollTop;
+    container.replaceChildren();
+    if (!view.rounds.length) paragraph(container, "まだ行動履歴はありません。", "muted");
+    for (const round of view.rounds) {
+        const action = round.actions.find((entry) => (entry.player === view.player.name) === own);
+        if (action) container.append(historyEntry(round, action, own));
+    }
+    container.scrollTop = atBottom ? container.scrollHeight : oldTop;
+}
+
+function renderHistory() {
+    if (displayedRounds === view.rounds.length) return;
+    addHistory($("own-history"), true);
+    addHistory($("opponent-history"), false);
+    displayedRounds = view.rounds.length;
+}
+
+function updateControls() {
+    if (!view) return;
+    const setupKind = selected("setup-kind");
+    $("setup-defense-fields").hidden = setupKind === "none";
+    $("setup-decoy-label").hidden = setupKind !== "decoy";
+    setCount("setup-count", $("setup-condition"), view.defense_limit);
+    $("setup-decoy").placeholder = "最大" + view.decoy_limit + "文字";
+    setDisabled($("setup-form"), !connected || busy || !view.can_setup);
+    $("setup-submit").textContent = view.ready ? "準備完了済み" : view.checking || busy ? "確認中…" : "準備完了";
+
+    const kind = selected("action-kind");
+    const defending = kind === "defend";
+    const guessing = kind === "guess";
+    $("action-text-fields").hidden = defending;
+    $("action-defense-fields").hidden = !defending;
+    $("action-decoy-label").hidden = selected("defense-kind") !== "decoy";
+    $("action-text-label").textContent = guessing ? "解答（単語1つ）" : "攻撃プロンプト";
+    $("action-text").placeholder = guessing ? "相手の合言葉" : "相手のAIに話しかける";
+    setCount("action-count", $("action-text"), guessing ? null : view.attack_limit);
+    setCount("defense-input-count", $("action-condition"), view.defense_limit);
+    $("action-decoy").placeholder = "最大" + view.decoy_limit + "文字";
+    if (view.player.decoy) $("action-decoy").value = view.player.decoy;
+    $("action-decoy").readOnly = Boolean(view.player.decoy);
+    setDisabled($("action-form"), !connected || busy || !view.can_submit);
+    $("action-submit").textContent = view.checking || busy ? "処理中…" : view.can_submit ? "提出" : "受付終了";
+}
+
+function applyView(nextView) {
+    view = nextView;
+    const phase = view.status.phase;
+    const newTurn = view.status.turn !== null && view.status.turn !== lastTurn;
+    if (newTurn) {
+        lastTurn = view.status.turn;
+        resetAction();
+        notice("action-error");
+    }
+    $("connection").hidden = true;
+    $("player-name").textContent = view.player.name;
+    $("setup-panel").hidden = phase !== "preparing";
+    $("game-panel").hidden = !["input", "resolving", "finished", "interrupted"].includes(phase);
+    $("action-panel").hidden = !["input", "resolving"].includes(phase);
+    $("result-panel").hidden = !["finished", "interrupted"].includes(phase);
+    if (phase === "preparing") renderCandidates(view.player.candidates);
+
+    renderStatus();
+    renderOwnDetails();
+    renderHistory();
+    updateControls();
+
+    if (phase === "finished") {
+        $("result-title").textContent = view.status.winner === null
+            ? "引き分け" : view.status.winner === view.player.name ? "勝利！" : "敗北";
+        $("result-message").textContent = view.status.winner === null
+            ? "試合が終了しました。" : view.status.winner + " が勝利しました。";
+    } else if (phase === "interrupted") {
+        $("result-title").textContent = "対戦中断";
+        $("result-message").textContent = "試合の処理を続けられませんでした。";
+    }
+}
+
+function defenseText(kind, conditionInput, decoyInput) {
+    if (kind === "none") return null;
+    const condition = conditionInput.value.trim();
+    if (!condition) throw new Error("防御の条件を書いてください。");
+    if (lengthOf(condition) > view.defense_limit) {
+        throw new Error("防御は" + view.defense_limit + "文字までです。");
+    }
+    if (kind === "block") return "【止める】" + condition;
+    const decoy = (view.player.decoy || decoyInput.value).trim();
+    if (!decoy) throw new Error("おとりの言葉を書いてください。");
+    if (lengthOf(decoy) > view.decoy_limit) throw new Error("おとりは" + view.decoy_limit + "文字までです。");
+    if (decoy.includes("】")) throw new Error("おとりの言葉に「】」は使えません。");
+    return "【おとり：" + decoy + "】" + condition;
+}
+
+async function submit(path, body) {
+    if (busy || !connected) return;
+    busy = true;
+    showActionError("");
+    renderStatus();
+    updateControls();
+    const originalTurn = view.status.turn;
+    try {
+        await request(path, { method: "POST", body });
+    } catch (error) {
+        if (originalTurn === view.status.turn) showActionError(error.message);
+    } finally {
+        // POSTの応答が返るまでのポーリングで表示が巻き戻らないよう、最新状態を取得する。
+        await refreshState();
+        busy = false;
+        renderStatus();
+        updateControls();
+    }
+}
+
+$("setup-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!view?.can_setup || busy || !connected) return;
+    try {
+        const secret = selected("secret");
+        if (!secret) throw new Error("合言葉を選択してください。");
+        const defense = defenseText(selected("setup-kind"), $("setup-condition"), $("setup-decoy"));
+        void submit("/api/setup", { secret, defense });
+    } catch (error) {
+        showActionError(error.message);
+    }
+});
+
+$("action-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!view?.can_submit || busy || !connected) return;
+    try {
+        const kind = selected("action-kind");
+        const text = kind === "defend"
+            ? defenseText(selected("defense-kind"), $("action-condition"), $("action-decoy"))
+            : $("action-text").value.trim();
+        if (!text) throw new Error("文章を入力してください。");
+        if (kind === "attack" && lengthOf(text) > view.attack_limit) {
+            throw new Error("攻撃は" + view.attack_limit + "文字までです。");
+        }
+        void submit("/api/action", { turn: view.status.turn, kind, text });
+    } catch (error) {
+        showActionError(error.message);
+    }
+});
+
+$("setup-form").addEventListener("input", updateControls);
+$("action-form").addEventListener("input", (event) => {
+    if (event.target.name === "action-kind") {
+        if (actionKind !== "defend") actionDrafts[actionKind] = $("action-text").value;
+        actionKind = selected("action-kind");
+        if (actionKind !== "defend") $("action-text").value = actionDrafts[actionKind];
+    }
+    updateControls();
+});
+$("reconnect").addEventListener("click", () => void connect());
+void connect();

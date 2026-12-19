@@ -14,22 +14,20 @@
 import argparse
 import datetime
 import getpass
-import json
 import os
 import unicodedata
-from pathlib import Path
 
 from .engine import Action, Game
 from .free_guard import ATTACK_EXAMPLES, RULES, DummyFreeGuard, FreeGuard, FreeRules, make_defense
 from .gate_guard import CAT_DESC, CAT_JA, CATS, DummyGateGuard, GateBodyGuard
 from .guard import DummyGuard, HFGuard, OpenAIGuard, load_dotenv
 from .judge import leaked
+from .match_log import LOG_DIR, MatchLog
 
 KINDS = {"a": "attack", "d": "defend", "g": "guess", "1": "attack", "2": "defend", "3": "guess",
          "攻撃": "attack", "防御": "defend", "解答": "guess", "あ": "attack"}
 KIND_JA = {"attack": "攻撃", "defend": "防御", "guess": "解答"}
 HISTORY_SHOW = 6   # 画面に出す過去のやり取りの数
-LOG_DIR = Path(__file__).resolve().parents[2] / "logs"
 
 
 def nfkc(s: str) -> str:
@@ -372,24 +370,9 @@ def show_results(game, actions, res, reveal_category):
 
 
 def save_log(game, path, args, guard=None, end=None):
-    data = {
-        "started": path.stem,
-        "backend": args.backend,
-        "settings": {"turns": game.config.max_turns, "slots": game.config.defense_slots,
-                     "reveal_category": not args.hide_category, "seed": args.seed,
-                     "defense_max_chars": game.config.defense_max_chars,
-                     **({"free_rules": vars(guard.rules), "reveal": game.reveal} if getattr(guard, "free_rules", False) else {})},
-        "candidates": game.candidates,
-        "players": [{"name": p.name, "secret": p.secret, "decoy": p.decoy, "defenses_final": list(p.defenses),
-                     "received": p.history} for p in game.players],
-        "event": game.event[0],
-        "log": game.log,
-        "winners": [p.name for p in game.winners],
-        "finished": game.is_over(),
-        # 終わり方：finished（最後まで遊んだ）/ quit（途中でやめた）/ error（エラーで止まった）/ playing（途中）
-        "end": end or ("finished" if game.is_over() else "playing"),
-    }
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    MatchLog(path, args.backend, args.seed).save(
+        game, guard, end=end, reveal_category=not args.hide_category,
+    )
 
 
 def main():

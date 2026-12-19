@@ -4,3 +4,7 @@ accelerate
 gradio
 openai
 pytest
+fastapi
+uvicorn
+httpx
+httpx2; python_version >= "3.11"
