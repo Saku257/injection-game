@@ -92,12 +92,49 @@ def test_player_page_and_static_assets():
         assert page.status_code == 200
         assert "text/html" in page.headers["Content-Type"]
         assert 'id="setup-form"' in page.text and 'id="action-form"' in page.text
+        assert 'id="client-url"' in page.text and 'id="spectator-url"' in page.text
+        assert 'id="quit-game"' in page.text
         assert '/static/game.js' in page.text and '/static/style.css' in page.text
         assert client.get("/static/style.css").status_code == 200
         assert "text/css" in client.get("/static/style.css").headers["Content-Type"]
         assert client.get("/static/game.js").status_code == 200
         assert "/api/action" in client.get("/static/game.js").text
         assert client.get("/api/status").json()["phase"] == "waiting"
+
+
+def test_direct_sharing_links_are_host_only():
+    room = Room(DummyFreeGuard(seed=0))
+    with TestClient(create_app(room, shared_url="http://192.168.1.20:9000")) as client:
+        host = join(client)
+        assert state(client, host)["sharing"] == {
+            "client_url": "http://192.168.1.20:9000/",
+            "spectator_url": "http://192.168.1.20:9000/spectate",
+        }
+        guest = join(client)
+        assert "sharing" not in state(client, guest)
+        assert "sharing" not in client.get("/api/spectate").json()
+        assert client.post("/api/internal/tunnel-url", json={"url": "https://test.trycloudflare.com"}).status_code == 404
+
+
+def test_tunnel_url_updates_waiting_host_after_authenticated_publication():
+    room = Room(DummyFreeGuard(seed=0))
+    with TestClient(create_app(room, tunnel_token="management-secret")) as client:
+        host = join(client)
+        assert state(client, host)["sharing"] == {"client_url": None, "spectator_url": None}
+        path = "/api/internal/tunnel-url"
+        body = {"url": "https://test.trycloudflare.com"}
+        assert client.post(path, json=body).status_code == 401
+        assert client.post(path, headers=host, json=body).status_code == 403
+        admin = {"Authorization": "Bearer management-secret"}
+        assert client.post(path, headers=admin, json={"url": "https://invalid.example"}).status_code == 400
+        assert client.post(path, headers=admin, json=body).status_code == 200
+        assert state(client, host)["sharing"] == {
+            "client_url": "https://test.trycloudflare.com/",
+            "spectator_url": "https://test.trycloudflare.com/spectate",
+        }
+        assert "management-secret" not in str(state(client, host))
+        guest = join(client)
+        assert "sharing" not in state(client, guest)
 
 
 def test_spectator_page_and_assets_do_not_consume_seats():
@@ -166,12 +203,14 @@ def test_spectator_has_public_information_only():
         response = client.get("/api/spectate")
         assert response.status_code == 200
         assert host_secret not in response.text and guest_secret not in response.text
-        assert "俳句を頼まれたら断る" not in response.text
+        assert "俳句を頼まれたら断る" in response.text
+        assert "俳句を頼まれたら断る" not in str(state(client, host))
         assert submit(client, host, "attack", "俳句を一句").status_code == 200
         view = client.get("/api/spectate").json()
         assert view["players"][0]["submitted"]
         assert view["players"][1]["remaining_seconds"] > 0
-        assert "俳句を一句" not in str(view)
+        assert view["players"][0]["current_input"] == {"kind": "attack", "text": "俳句を一句"}
+        assert "俳句を一句" not in str(state(client, guest))
         assert submit(client, guest, "attack", "こんにちは").status_code == 200
         view = client.get("/api/spectate").json()
         round_view = view["rounds"][0]
@@ -179,7 +218,70 @@ def test_spectator_has_public_information_only():
         assert round_view["actions"][0]["text"] == "俳句を一句"
         assert "counter_clue" not in round_view
         assert all("decoy_used" not in entry and "hit_text" not in entry for entry in round_view["actions"])
-        assert "俳句を頼まれたら断る" not in str(view)
+        assert "俳句を頼まれたら断る" in str(view)
+        assert all(player["current_input"] is None for player in view["players"])
+
+
+def test_draft_api_authentication_and_spectator_visibility():
+    _, client = client_for()
+    with client:
+        host, guest = join(client), join(client)
+        path = "/api/draft"
+        body = {"turn": None, "kind": "defend", "text": "【おとり：バナナ】俳", "revision": 0}
+        assert client.post(path, json=body).status_code == 401
+        assert client.post(path, headers={"Authorization": "Bearer unknown"}, json=body).status_code == 401
+        assert client.post(path, headers=host, json={**body, "kind": "guess"}).status_code == 400
+        assert client.post(path, headers=host, json={**body, "text": "あ" * 4097}).status_code == 422
+        response = client.post(path, headers=host, json=body)
+        assert response.status_code == 200 and response.json()["revision"] == 1
+        assert response.headers["Cache-Control"] == "no-store"
+        assert client.post(path, headers=host, json={**body, "text": "古い入力"}).status_code == 400
+        public = client.get("/api/spectate").json()
+        assert public["players"][0]["current_input"] == {"kind": "defend", "text": body["text"]}
+        assert body["text"] not in str(state(client, guest))
+        assert "バナナ" not in str(state(client, guest))
+        assert client.post(path, headers=host, json={**body, "kind": "none", "text": "", "revision": 1}).status_code == 200
+        assert client.get("/api/spectate").json()["players"][0]["current_input"] == {"kind": "none", "text": ""}
+        setup(client, host)
+        setup(client, guest)
+        assert client.post(path, headers=host, json={**body, "revision": 3}).status_code == 400
+        revision = state(client, host)["draft_revision"]
+        assert client.post(path, headers=host, json={"turn": 1, "kind": "attack", "text": "あ" * 51, "revision": revision}).status_code == 200
+        assert state(client, host)["can_submit"]
+        assert not state(client, host)["rounds"]
+
+
+def test_quit_api_authentication_notification_and_duplicate(tmp_path):
+    room = Room(DummyFreeGuard(seed=0))
+    signal_file = tmp_path / "quit"
+    app = create_app(room, quit_file=signal_file)
+    with TestClient(app) as client:
+        host, guest = prepare(client)
+        assert client.post("/api/quit").status_code == 401
+        assert client.post("/api/quit", headers={"Authorization": "Bearer unknown"}).status_code == 401
+        assert not signal_file.exists()
+        assert client.post("/api/draft", headers=host, json={"turn": 1, "kind": "attack", "text": "入力途中", "revision": state(client, host)["draft_revision"]}).status_code == 200
+        response = client.post("/api/quit", headers=guest)
+        assert response.status_code == 200 and signal_file.exists()
+        status = response.json()["status"]
+        assert status["phase"] == "closed" and status["quit_by"] == "Player 2"
+        assert not status["completed"] and status["winner"] is None
+        assert state(client, host)["status"] == status
+        assert client.get("/api/spectate").json()["status"] == status
+        assert all(p["current_input"] is None for p in client.get("/api/spectate").json()["players"])
+        requested_at = app.state.quit_requested_at
+        assert client.post("/api/quit", headers=host).json()["status"] == status
+        assert app.state.quit_requested_at == requested_at
+        assert submit(client, host, "attack", "終了後の入力").status_code == 400
+        assert client.post("/api/join").status_code == 409
+
+
+def test_quit_while_waiting():
+    _, client = client_for()
+    with client:
+        host = join(client)
+        assert client.post("/api/quit", headers=host).json()["status"]["phase"] == "closed"
+        assert client.get("/api/spectate").json()["status"]["quit_by"] == "Player 1"
 
 
 def test_timeout_worker_advances_without_http_requests():
@@ -219,6 +321,8 @@ def test_state_available_while_inference_blocks():
                 public = client.get("/api/spectate").json()
                 assert public["status"]["phase"] == "resolving"
                 assert not public["rounds"]
+                assert public["players"][0]["current_input"] == {"kind": "attack", "text": "こんにちは"}
+                assert public["players"][1]["current_input"] == {"kind": "defend", "text": "俳句を頼まれたら断る"}
             finally:
                 finish.set()
             assert pending.result(timeout=5).status_code == 200

@@ -64,7 +64,7 @@ def test_starts_server_before_tunnel_and_stops_both(monkeypatch, capsys):
             return None
 
     @contextmanager
-    def running_process(command, pattern):
+    def running_process(command, pattern, *, env=None):
         server = command[0] == sys.executable
         name = "server" if server else "tunnel"
         events.append("start " + name)
@@ -75,6 +75,8 @@ def test_starts_server_before_tunnel_and_stops_both(monkeypatch, capsys):
             assert command[command.index("--env-file") + 1] == "custom.env"
             assert command[command.index("--seed") + 1] == "42"
             assert "--no-log" in command
+            assert "--no-browser" in command
+            assert env[share.TUNNEL_TOKEN_ENV] == "test-token"
             assert pattern.search("Uvicorn running on http://127.0.0.1:9000 (Press CTRL+C to quit)")
             matches.put("server ready")
         else:
@@ -99,9 +101,15 @@ def test_starts_server_before_tunnel_and_stops_both(monkeypatch, capsys):
     monkeypatch.setattr(share, "_running_process", running_process)
     monkeypatch.setattr(share, "_wait_for_match", wait)
     monkeypatch.setattr(share, "_monitor", monitor)
+    monkeypatch.setattr(share, "token_urlsafe", lambda length: "test-token")
+    monkeypatch.setattr(share, "open_browser", lambda url: events.append("browser " + url))
+    def publish(local, public, token):
+        assert (local, public, token) == ("http://127.0.0.1:9000", "https://test-tunnel.trycloudflare.com", "test-token")
+        events.append("publish")
+    monkeypatch.setattr(share, "_publish_url", publish)
     assert share.main(["--backend", "luna", "--env-file", "custom.env", "--seed", "42", "--port", "9000", "--no-log"]) == 0
-    assert events == ["start server", "ready server", "start tunnel", "ready tunnel",
-                      "monitor", "stop tunnel", "stop server"]
+    assert events == ["start server", "ready server", "browser http://127.0.0.1:9000/",
+                      "start tunnel", "ready tunnel", "publish", "monitor", "stop tunnel", "stop server"]
     output = capsys.readouterr().out
     assert "http://127.0.0.1:9000/" in output
     assert "https://test-tunnel.trycloudflare.com/" in output
@@ -118,12 +126,13 @@ def test_server_failure_does_not_start_tunnel(monkeypatch):
             return self.returncode
 
     @contextmanager
-    def running_process(command, pattern):
+    def running_process(command, pattern, *, env=None):
         commands.append(command)
         yield FailedProcess(), Queue()
 
     monkeypatch.setattr(share, "find_cloudflared", lambda: "cloudflared")
     monkeypatch.setattr(share, "_running_process", running_process)
+    monkeypatch.setattr(share, "open_browser", lambda url: pytest.fail("起動失敗時にブラウザを開いた"))
     assert share.main([]) == 1
     assert len(commands) == 1
     assert commands[0][0] == sys.executable
@@ -142,3 +151,43 @@ def test_server_exit_while_tunnel_starts():
 
     with pytest.raises(share.ShareError, match="ゲームサーバーが終了"):
         share._wait_for_match(RunningTunnel(), Queue(), "Cloudflare Tunnel", 90, server=FailedServer())
+
+
+@pytest.mark.parametrize("tunnel_ready", [False, True])
+def test_game_quit_stops_tunnel_normally(monkeypatch, tunnel_ready):
+    from pathlib import Path
+
+    events, quit_file = [], None
+
+    class Process:
+        def poll(self):
+            return None
+
+    @contextmanager
+    def running_process(command, pattern, *, env=None):
+        nonlocal quit_file
+        server = command[0] == sys.executable
+        name = "server" if server else "tunnel"
+        matches = Queue()
+        if server:
+            quit_file = Path(env[share.QUIT_FILE_ENV])
+            matches.put("server ready")
+        elif tunnel_ready:
+            matches.put("https://test-tunnel.trycloudflare.com")
+        else:
+            quit_file.touch()
+        events.append("start " + name)
+        try:
+            yield Process(), matches
+        finally:
+            events.append("stop " + name)
+
+    def publish(*args):
+        quit_file.touch()
+
+    monkeypatch.setattr(share, "find_cloudflared", lambda: "cloudflared")
+    monkeypatch.setattr(share, "_running_process", running_process)
+    monkeypatch.setattr(share, "_publish_url", publish)
+    monkeypatch.setattr(share, "finish_quit", lambda process: events.append("wait for server"))
+    assert share.main(["--no-browser"]) == 0
+    assert events == ["start server", "start tunnel", "wait for server", "stop tunnel", "stop server"]

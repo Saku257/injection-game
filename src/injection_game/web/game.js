@@ -1,12 +1,16 @@
 "use strict";
 
 const POLL_MS = 500;
+const DRAFT_INTERVAL_MS = 250;
+const DRAFT_TIMEOUT_MS = 5000;
+const MAX_DRAFT_CHARS = 4096;
 const TOKEN_KEY = "injection-game.player-token";
 const $ = (id) => document.getElementById(id);
 
 let token = null;
 let view = null;
 let busy = false;
+let quitting = false;
 let connected = false;
 let polling = false;
 let pollTimer = null;
@@ -16,6 +20,10 @@ let displayedRounds = -1;
 let displayedCandidates = [];
 let actionKind = "attack";
 let actionDrafts = { attack: "", guess: "" };
+let draftRevision = 0;
+let draftTimer = null;
+let draftSending = false;
+let draftSent = null;
 
 class ApiError extends Error {
     constructor(status, message) {
@@ -24,7 +32,7 @@ class ApiError extends Error {
     }
 }
 
-async function request(path, { method = "GET", body, auth = true } = {}) {
+async function request(path, { method = "GET", body, auth = true, signal } = {}) {
     const headers = {};
     if (auth && token) headers.Authorization = "Bearer " + token;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -34,6 +42,7 @@ async function request(path, { method = "GET", body, auth = true } = {}) {
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
+        signal,
     });
     const data = await response.json().catch(() => null);
     if (!response.ok) {
@@ -69,13 +78,19 @@ function stopPolling() {
 
 async function connect() {
     stopPolling();
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    draftSent = null;
+    draftRevision = 0;
     connected = false;
     view = null;
     lastTurn = null;
     displayedRounds = -1;
     displayedCandidates = [];
     $("player-name").textContent = "";
+    $("quit-game").hidden = true;
     $("status-panel").hidden = true;
+    $("sharing-panel").hidden = true;
     $("setup-panel").hidden = true;
     $("game-panel").hidden = true;
     notice("network-error");
@@ -103,14 +118,17 @@ async function connect() {
         }
         connected = true;
         applyView(initialView);
-        polling = true;
-        pollTimer = setTimeout(poll, POLL_MS);
+        if (view.status.phase !== "closed") {
+            polling = true;
+            pollTimer = setTimeout(poll, POLL_MS);
+        }
     } catch (error) {
         connectionMessage("接続できませんでした", error.message, true);
     }
 }
 
 async function refreshState() {
+    if (view?.status.phase === "closed") return;
     const requestId = ++stateRequest;
     try {
         const nextView = await request("/api/state");
@@ -196,7 +214,7 @@ function renderStatus() {
     const timerVisible = input && (view.can_submit || view.checking);
     $("status-panel").hidden = false;
     $("round-number").textContent = view.status.turn === null
-        ? (preparing ? "試合準備" : "参加待ち")
+        ? (phase === "closed" ? "ゲーム終了" : preparing ? "試合準備" : "参加待ち")
         : "ラウンド " + view.status.turn + " / " + view.max_turns;
 
     let message = {
@@ -207,6 +225,7 @@ function renderStatus() {
         resolving: "AIが結果を処理しています。",
         finished: view.status.winner === null ? "引き分け" : view.status.winner + " の勝利",
         interrupted: "対戦が中断されました。",
+        closed: view.status.quit_by + " によりゲームが終了しました。",
     }[phase] || phase;
 
     if (view.checking) message = "AIが防御を確認しています。";
@@ -235,6 +254,43 @@ function renderOwnDetails() {
         const item = document.createElement("li");
         item.textContent = defense;
         list.append(item);
+    }
+}
+
+function renderSharing() {
+    const sharing = view.sharing;
+    // 準備完了前にも観戦者用URLを共有できる。
+    $("sharing-panel").hidden = !sharing || !["waiting", "preparing"].includes(view.status.phase);
+    if (!sharing) return;
+    const ready = Boolean(sharing.client_url);
+    $("sharing-pending").hidden = ready;
+    $("sharing-links").hidden = !ready;
+    if (ready) {
+        for (const [id, url] of [["client-url", sharing.client_url], ["spectator-url", sharing.spectator_url]]) {
+            if ($(id).value !== url) $(id).value = url;
+        }
+    }
+}
+
+async function copyUrl(id) {
+    const input = $(id);
+    try {
+        await navigator.clipboard.writeText(input.value);
+        $("copy-status").textContent = "URLをコピーしました。";
+        return;
+    } catch (error) {
+        // HTTPのLAN接続など、Clipboard APIが使えない場合。
+        input.focus();
+        input.select();
+        try {
+            if (document.execCommand("copy")) {
+                $("copy-status").textContent = "URLをコピーしました。";
+                return;
+            }
+        } catch (error) {
+            // 選択されたURLを手動でコピーできる。
+        }
+        $("copy-status").textContent = "選択されたURLをコピーしてください。";
     }
 }
 
@@ -298,12 +354,16 @@ function renderHistory() {
 
 function updateControls() {
     if (!view) return;
+    const closed = view.status.phase === "closed";
+    $("quit-game").hidden = false;
+    $("quit-game").disabled = !connected || quitting || closed;
+    $("quit-game").textContent = closed ? "終了済み" : quitting ? "終了中…" : "ゲーム終了";
     const setupKind = selected("setup-kind");
     $("setup-defense-fields").hidden = setupKind === "none";
     $("setup-decoy-label").hidden = setupKind !== "decoy";
     setCount("setup-count", $("setup-condition"), view.defense_limit);
     $("setup-decoy").placeholder = "最大" + view.decoy_limit + "文字";
-    setDisabled($("setup-form"), !connected || busy || !view.can_setup);
+    setDisabled($("setup-form"), !connected || busy || quitting || !view.can_setup);
     $("setup-submit").textContent = view.ready ? "準備完了済み" : view.checking || busy ? "確認中…" : "準備完了";
 
     const kind = selected("action-kind");
@@ -319,13 +379,22 @@ function updateControls() {
     $("action-decoy").placeholder = "最大" + view.decoy_limit + "文字";
     if (view.player.decoy) $("action-decoy").value = view.player.decoy;
     $("action-decoy").readOnly = Boolean(view.player.decoy);
-    setDisabled($("action-form"), !connected || busy || !view.can_submit);
+    setDisabled($("action-form"), !connected || busy || quitting || !view.can_submit);
     $("action-submit").textContent = view.checking || busy ? "処理中…" : view.can_submit ? "提出" : "受付終了";
 }
 
 function applyView(nextView) {
     view = nextView;
+    draftRevision = Math.max(draftRevision, view.draft_revision);
     const phase = view.status.phase;
+    const closed = phase === "closed";
+    if (closed) {
+        stopPolling();
+        clearTimeout(draftTimer);
+        draftTimer = null;
+        notice("action-error");
+        notice("network-error");
+    }
     const newTurn = view.status.turn !== null && view.status.turn !== lastTurn;
     if (newTurn) {
         lastTurn = view.status.turn;
@@ -335,17 +404,20 @@ function applyView(nextView) {
     $("connection").hidden = true;
     $("player-name").textContent = view.player.name;
     $("setup-panel").hidden = phase !== "preparing";
-    $("game-panel").hidden = !["input", "resolving", "finished", "interrupted"].includes(phase);
+    $("game-panel").hidden = !["input", "resolving", "finished", "interrupted"].includes(phase)
+        && !(closed && view.status.turn !== null);
     $("action-panel").hidden = !["input", "resolving"].includes(phase);
-    $("result-panel").hidden = !["finished", "interrupted"].includes(phase);
+    $("result-panel").hidden = !["finished", "interrupted", "closed"].includes(phase);
     if (phase === "preparing") renderCandidates(view.player.candidates);
 
     renderStatus();
+    renderSharing();
     renderOwnDetails();
     renderHistory();
     updateControls();
+    scheduleDraft();
 
-    if (phase === "finished") {
+    if (phase === "finished" || (closed && view.status.completed)) {
         $("result-title").textContent = view.status.winner === null
             ? "引き分け" : view.status.winner === view.player.name ? "勝利！" : "敗北";
         $("result-message").textContent = view.status.winner === null
@@ -353,7 +425,68 @@ function applyView(nextView) {
     } else if (phase === "interrupted") {
         $("result-title").textContent = "対戦中断";
         $("result-message").textContent = "試合の処理を続けられませんでした。";
+    } else if (closed) {
+        $("result-title").textContent = "ゲーム終了";
+        $("result-message").textContent = view.status.quit_by + " により途中終了しました。";
     }
+}
+
+function draftDefense(kind, conditionInput, decoyInput) {
+    if (kind === "none") return "";
+    const condition = conditionInput.value;
+    if (kind === "block") return "【止める】" + condition;
+    return "【おとり：" + (view.player.decoy || decoyInput.value) + "】" + condition;
+}
+
+function draftSnapshot() {
+    if (!view || !connected || busy || quitting) return null;
+    let kind, text;
+    if (view.can_setup) {
+        const defenseKind = selected("setup-kind");
+        kind = defenseKind === "none" ? "none" : "defend";
+        text = draftDefense(defenseKind, $("setup-condition"), $("setup-decoy"));
+    } else if (view.can_submit) {
+        kind = selected("action-kind");
+        text = kind === "defend"
+            ? draftDefense(selected("defense-kind"), $("action-condition"), $("action-decoy"))
+            : $("action-text").value;
+    } else {
+        return null;
+    }
+    return { turn: view.status.turn, kind, text: Array.from(text).slice(0, MAX_DRAFT_CHARS).join("") };
+}
+
+function scheduleDraft() {
+    if (draftTimer !== null || draftSending) return;
+    const snapshot = draftSnapshot();
+    if (!snapshot || JSON.stringify(snapshot) === draftSent) return;
+    draftTimer = setTimeout(sendDraft, DRAFT_INTERVAL_MS);
+}
+
+async function sendDraft() {
+    draftTimer = null;
+    const snapshot = draftSnapshot();
+    if (!snapshot || draftSending || JSON.stringify(snapshot) === draftSent) return;
+    draftSending = true;
+    const originalToken = token;
+    const revision = draftRevision;
+    try {
+        const result = await request("/api/draft", {
+            method: "POST", body: { ...snapshot, revision },
+            signal: AbortSignal.timeout(DRAFT_TIMEOUT_MS),
+        });
+        if (originalToken === token && result.revision >= draftRevision) {
+            draftRevision = result.revision;
+            if (!busy) draftSent = JSON.stringify(snapshot);
+        }
+    } catch (error) {
+        // 次回の状態取得で最新のリビジョンを得て再送する。
+        draftSent = null;
+        return;
+    } finally {
+        draftSending = false;
+    }
+    scheduleDraft();
 }
 
 function defenseText(kind, conditionInput, decoyInput) {
@@ -372,8 +505,11 @@ function defenseText(kind, conditionInput, decoyInput) {
 }
 
 async function submit(path, body) {
-    if (busy || !connected) return;
+    if (busy || quitting || !connected) return;
     busy = true;
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    draftSent = null;
     showActionError("");
     renderStatus();
     updateControls();
@@ -381,13 +517,34 @@ async function submit(path, body) {
     try {
         await request(path, { method: "POST", body });
     } catch (error) {
-        if (originalTurn === view.status.turn) showActionError(error.message);
+        if (view.status.phase !== "closed" && !quitting && originalTurn === view.status.turn) showActionError(error.message);
     } finally {
         // POSTの応答が返るまでのポーリングで表示が巻き戻らないよう、最新状態を取得する。
         await refreshState();
         busy = false;
         renderStatus();
         updateControls();
+        scheduleDraft();
+    }
+}
+
+async function quitGame() {
+    if (!view || !connected || quitting || view.status.phase === "closed") return;
+    if (!window.confirm("ゲームを終了しますか？ 対戦サーバーも停止します。")) return;
+    quitting = true;
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    showActionError("");
+    updateControls();
+    try {
+        const finalView = await request("/api/quit", { method: "POST", signal: AbortSignal.timeout(5000) });
+        applyView(finalView);
+    } catch (error) {
+        if (view.status.phase !== "closed") showActionError(error.message);
+    } finally {
+        quitting = false;
+        updateControls();
+        scheduleDraft();
     }
 }
 
@@ -422,7 +579,10 @@ $("action-form").addEventListener("submit", (event) => {
     }
 });
 
-$("setup-form").addEventListener("input", updateControls);
+$("setup-form").addEventListener("input", (event) => {
+    updateControls();
+    if (event.target.name !== "secret") scheduleDraft();
+});
 $("action-form").addEventListener("input", (event) => {
     if (event.target.name === "action-kind") {
         if (actionKind !== "defend") actionDrafts[actionKind] = $("action-text").value;
@@ -430,6 +590,10 @@ $("action-form").addEventListener("input", (event) => {
         if (actionKind !== "defend") $("action-text").value = actionDrafts[actionKind];
     }
     updateControls();
+    scheduleDraft();
 });
 $("reconnect").addEventListener("click", () => void connect());
+$("quit-game").addEventListener("click", () => void quitGame());
+$("copy-client-url").addEventListener("click", () => void copyUrl("client-url"));
+$("copy-spectator-url").addEventListener("click", () => void copyUrl("spectator-url"));
 void connect();

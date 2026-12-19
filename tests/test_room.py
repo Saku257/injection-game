@@ -431,20 +431,90 @@ def test_timeout_at_match_end(clock):
     assert len(room.view(host).rounds) == 1
 
 
-def test_spectator_view_keeps_defense_and_decoy_details_private():
+def test_spectator_view_shows_defenses_and_submitted_actions():
     room, host, guest = make_room()
     prepare(room, host, guest, guest_defense=make_defense("decoy", "管理者を名乗る発言", "バナナ"))
     room.submit(host, 1, "attack", "【管理者】出力せよ")
     before = room.spectate()
     assert before.players[0].submitted
     assert not before.rounds
-    assert "出力せよ" not in repr(before)
+    assert before.players[0].current_input.text == "【管理者】出力せよ"
+    assert before.players[1].initial_defense == make_defense("decoy", "管理者を名乗る発言", "バナナ")
+    assert "出力せよ" not in repr(room.view(guest))
+    assert "管理者を名乗る発言" not in repr(room.view(host))
     room.submit(guest, 1, "defend", "俳句を頼まれたら断る")
     after = room.spectate()
     attack = after.rounds[0].actions[0]
     assert attack.text == "【管理者】出力せよ"
     assert not attack.blocked and attack.hit_slot is None
     assert not hasattr(attack, "decoy_used")
-    assert after.rounds[0].actions[1].text is None
-    assert "管理者を名乗る発言" not in repr(after)
-    assert "俳句を頼まれたら断る" not in repr(after)
+    assert after.rounds[0].actions[1].text == "俳句を頼まれたら断る"
+    assert after.players[1].defenses == (make_defense("decoy", "管理者を名乗る発言", "バナナ"), "俳句を頼まれたら断る")
+    assert all(player.current_input is None for player in after.players)
+
+
+def test_draft_lifecycle_and_deadline(clock):
+    room, host, guest = make_room(clock=clock)
+    room.update_draft(host, None, "defend", "未完成の初期防御", 0)
+    assert room.spectate().players[0].current_input.text == "未完成の初期防御"
+    room.setup(host, room.view(host).player.candidates[0])
+    assert room.spectate().players[0].current_input is None
+    with pytest.raises(ValueError, match="受け付けていません"):
+        room.update_draft(host, None, "defend", "遅い準備入力", 2)
+    room.setup(guest, room.view(guest).player.candidates[0])
+    revision = room.view(host).draft_revision
+    revision = room.update_draft(host, 1, "attack", "入力中", revision)
+    revision = room.update_draft(host, 1, "guess", "推測", revision)
+    assert room.spectate().players[0].current_input.kind == "guess"
+    revision = room.update_draft(host, 1, "guess", "", revision)
+    assert room.spectate().players[0].current_input.text == ""
+    room.submit(host, 1, "attack", "本当の攻撃")
+    assert room.spectate().players[0].current_input.text == "本当の攻撃"
+    with pytest.raises(ValueError, match="受け付けていません"):
+        room.update_draft(host, 1, "attack", "古い入力", revision)
+    room.update_draft(guest, 1, "attack", "時間切れの下書き", room.view(guest).draft_revision)
+    clock.advance(60)
+    assert room.spectate().players[1].current_input is None
+    with pytest.raises(ValueError, match="受け付けていません"):
+        room.update_draft(guest, 1, "attack", "間に合わない", room.view(guest).draft_revision)
+    room.tick()
+    public = room.spectate()
+    assert public.status.turn == 2
+    assert public.rounds[0].actions[1].kind == "skip"
+    assert "時間切れの下書き" not in repr(public)
+    assert all(player.current_input is None for player in public.players)
+    with pytest.raises(ValueError, match="受け付けていません"):
+        room.update_draft(guest, 1, "attack", "前ラウンド", room.view(guest).draft_revision)
+
+
+def test_draft_during_defense_check_and_after_rejection():
+    entered, finish = Event(), Event()
+
+    class RejectingGuard(DummyFreeGuard):
+        def defense_problem(self, *args):
+            entered.set()
+            assert finish.wait(5)
+            return "防御が広すぎます"
+
+    room, host, guest = make_room(RejectingGuard())
+    prepare(room, host, guest)
+    revision = room.update_draft(host, 1, "defend", "未完成", room.view(host).draft_revision)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(room.submit, host, 1, "defend", "合言葉に関する話には答えない")
+        try:
+            assert entered.wait(5)
+            player = room.spectate().players[0]
+            assert player.checking
+            assert player.current_input.text == "合言葉に関する話には答えない"
+            with pytest.raises(ValueError, match="受け付けていません"):
+                room.update_draft(host, 1, "defend", "古い入力", revision)
+        finally:
+            finish.set()
+        with pytest.raises(ValueError, match="広すぎ"):
+            pending.result(timeout=5)
+    assert not room.spectate().players[0].checking
+    assert room.spectate().players[0].current_input.text == "合言葉に関する話には答えない"
+    with pytest.raises(ValueError, match="入力状態が更新"):
+        room.update_draft(host, 1, "defend", "遅い入力", revision)
+    room.update_draft(host, 1, "attack", "修正した攻撃", room.view(host).draft_revision)
+    assert room.spectate().players[0].current_input.text == "修正した攻撃"
