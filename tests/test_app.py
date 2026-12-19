@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
+import re
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from injection_game import app as app_module
 from injection_game.app import create_app
 from injection_game.engine import GameConfig
 from injection_game.free_guard import DummyFreeGuard, FreeGuard
@@ -107,6 +109,28 @@ def test_player_page_and_static_assets():
         assert "/api/action" in client.get("/static/game.js").text
         assert "/api/restart" in client.get("/static/game.js").text
         assert client.get("/api/status").json()["phase"] == "waiting"
+
+
+def test_web_asset_urls_change_when_files_are_updated(tmp_path, monkeypatch):
+    for filename in ("index.html", "spectate.html", "game.js", "spectate.js", "style.css"):
+        (tmp_path / filename).write_bytes((app_module.WEB_DIR / filename).read_bytes())
+    monkeypatch.setattr(app_module, "WEB_DIR", tmp_path)
+    with TestClient(create_app(Room(DummyFreeGuard()))) as client:
+        def asset_urls(page):
+            response = client.get(page)
+            assert response.headers["Cache-Control"] == "no-cache"
+            return re.findall(r'"(/static/[^"?]+\?v=[0-9a-f]{16})"', response.text)
+
+        before = asset_urls("/")
+        spectator_before = asset_urls("/spectate")
+        assert len(before) == len(spectator_before) == 2
+        assert before[0] == spectator_before[0]
+        assert client.get(before[1]).headers["Cache-Control"] == "no-cache"
+        (tmp_path / "game.js").write_text("// updated game script", encoding="utf-8")
+        after = asset_urls("/")
+        assert after[0] == before[0] and after[1] != before[1]
+        assert client.get(after[1]).text == "// updated game script"
+        assert asset_urls("/spectate") == spectator_before
 
 
 def test_direct_sharing_links_are_host_only():

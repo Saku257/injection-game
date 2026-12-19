@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
 from secrets import compare_digest
 from threading import Event, Lock, Thread
@@ -18,7 +19,7 @@ from typing import Literal
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -36,6 +37,16 @@ SHUTDOWN_GRACE_SECONDS = 2
 MODEL_REQUEST_TIMEOUT_SECONDS = 120
 WEB_DIR = Path(__file__).resolve().parent / "web"
 logger = logging.getLogger(__name__)
+
+
+def web_page(filename: str, script: str) -> HTMLResponse:
+    """HTMLと同じ版のJavaScript・CSSをブラウザに読み込ませる。"""
+    html = (WEB_DIR / filename).read_text(encoding="utf-8")
+    for asset in ("style.css", script):
+        version = sha256((WEB_DIR / asset).read_bytes()).hexdigest()[:16]
+        url = f"/static/{asset}"
+        html = html.replace(f'"{url}"', f'"{url}?v={version}"')
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 class MatchRequest(BaseModel):
@@ -183,11 +194,11 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
 
     @app.get("/", include_in_schema=False)
     def index():
-        return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+        return web_page("index.html", "game.js")
 
     @app.get("/spectate", include_in_schema=False)
     def spectator_page():
-        return FileResponse(WEB_DIR / "spectate.html", headers={"Cache-Control": "no-cache"})
+        return web_page("spectate.html", "spectate.js")
 
     def player_token(credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> str:
         if credentials is None or credentials.scheme.lower() != "bearer":
@@ -209,6 +220,8 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
         response = await call_next(request)
         if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
+        elif request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
         return response
 
     @app.exception_handler(RoomInputError)
