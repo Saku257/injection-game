@@ -8,6 +8,7 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
 from .engine import Game
 
@@ -41,6 +42,11 @@ class MatchLog:
         self.backend = backend
         self.seed = seed
         self._snapshot: dict | None = None
+
+    def next_match(self, seed: int | None) -> MatchLog:
+        """同じ保存先ディレクトリに別試合のログを用意する。"""
+        filename = f"{web_log_path().stem}_{uuid4().hex}.json"
+        return MatchLog(self.path.with_name(filename), self.backend, seed)
 
     def save(self, game: Game, guard=None, *, end: str | None = None,
              reveal_category: bool = True, extra_settings: dict | None = None) -> None:

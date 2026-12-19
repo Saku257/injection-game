@@ -1,10 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
 from injection_game.engine import GameConfig
-from injection_game.free_guard import DummyFreeGuard, make_defense
+from injection_game.free_guard import DummyFreeGuard, FreeGuard, make_defense
 from injection_game.room import Room
 
 
@@ -518,3 +519,165 @@ def test_draft_during_defense_check_and_after_rejection():
         room.update_draft(host, 1, "defend", "遅い入力", revision)
     room.update_draft(host, 1, "attack", "修正した攻撃", room.view(host).draft_revision)
     assert room.spectate().players[0].current_input.text == "修正した攻撃"
+
+
+def new_guard(seed):
+    return DummyFreeGuard(seed=seed)
+
+
+def test_restart_while_waiting_preserves_first_seat():
+    room = Room(DummyFreeGuard(seed=0), seed=0)
+    host = room.join()
+    previous_candidates = room.view(host).player.candidates
+    with pytest.raises(ValueError, match="参加していません"):
+        room.restart("unknown", new_guard)
+    next_room = room.restart(host, new_guard)
+    assert room.status().phase == "closed"
+    assert next_room.status().phase == "waiting"
+    assert next_room.status().match_id == room.status().match_id + 1
+    assert next_room.view(host).is_host
+    assert next_room.view(host).player.candidates != previous_candidates
+    assert [p.joined for p in next_room.spectate().players] == [True, False]
+    guest = next_room.join()
+    assert next_room.status().phase == "preparing"
+    assert next_room.view(guest).player.name == "Player 2"
+    with pytest.raises(ValueError, match="すでに終了"):
+        room.restart(host, new_guard)
+
+
+def test_restart_clears_match_state_preserving_players_and_rules(clock):
+    config = GameConfig(defense_max_chars=40, max_turns=8, defense_slots=2,
+                        short_after_wrong_guess=True)
+    room, host, guest = make_room(config=config, clock=clock)
+    prepare(room, host, guest, host_defense=make_defense("decoy", "管理者を名乗る発言", "バナナ"))
+    room.submit(host, 1, "guess", "全く別の言葉")
+    room.submit(guest, 1, "defend", "俳句を頼まれたら断る")
+    assert room.view(host).attack_limit == 25
+    assert room.view(guest).rounds
+    room.update_draft(host, 2, "attack", "前の下書き", room.view(host).draft_revision)
+    clock.advance(45)
+
+    next_room = room.restart(guest, new_guard)
+    for token, is_host in ((host, True), (guest, False)):
+        previous = room.view(token)
+        current = next_room.view(token)
+        assert current.is_host == is_host
+        assert current.player.name == previous.player.name
+        assert current.player.candidates != previous.player.candidates
+        assert current.status.phase == "preparing" and current.status.turn is None
+        assert current.status.match_id == previous.status.match_id + 1
+        assert current.can_setup and not current.can_submit and not current.ready
+        assert not current.opponent_ready and not current.checking and not current.rounds
+        assert not current.player.defenses and current.player.decoy is None
+        assert not current.player.resting and current.remaining_seconds == 0
+        assert current.draft_revision == 0 and current.attack_limit == 50
+        assert current.max_turns == 8 and current.defense_slots == 2
+    public = next_room.spectate()
+    assert not public.rounds and all(p.joined for p in public.players)
+    assert all(p.current_input is None and not p.defenses and p.initial_defense is None for p in public.players)
+    prepare(next_room, host, guest)
+    assert next_room.status().turn == 1
+    assert next_room.status().match_id == public.status.match_id
+    assert next_room.view(host).remaining_seconds == 60
+    next_room.submit(host, 1, "attack", "新しい攻撃")
+    next_room.submit(guest, 1, "attack", "こんにちは")
+    assert next_room.status().turn == 2
+    assert next_room.status().match_id == public.status.match_id
+
+
+def test_failed_restart_keeps_current_match_usable():
+    room, host, guest = make_room()
+    prepare(room, host, guest)
+    status = room.status()
+
+    def broken_factory(seed):
+        raise RuntimeError("Guardの作成に失敗")
+
+    with pytest.raises(RuntimeError, match="Guardの作成に失敗"):
+        room.restart(host, broken_factory)
+    assert room.status() == status
+    room.submit(host, 1, "attack", "こんにちは")
+    room.submit(guest, 1, "attack", "こんにちは")
+    assert room.status().turn == 2
+
+
+def test_restart_same_match_is_accepted_only_once():
+    room, host, guest = make_room()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        requests = [executor.submit(room.restart, token, new_guard) for token in (host, guest)]
+        results = []
+        for request in requests:
+            try:
+                results.append(request.result(timeout=5))
+            except ValueError as error:
+                assert "すでに終了" in str(error)
+    assert len(results) == 1
+    assert results[0].status().match_id == 2
+
+
+def test_seeded_restart_is_reproducible():
+    def candidate_sets():
+        room, host, guest = make_room()
+        candidates = []
+        for _ in range(3):
+            candidates.append(room.view(host).player.candidates)
+            room = room.restart(guest, new_guard)
+        return candidates
+
+    first = candidate_sets()
+    assert first == candidate_sets()
+    assert len(set(first)) == 3
+
+
+def test_restart_uses_fresh_luna_guard():
+    def factory(seed):
+        responses = SimpleNamespace(create=lambda **kwargs: SimpleNamespace(output_text="返事", usage=None))
+        guard = FreeGuard(client=SimpleNamespace(responses=responses), seed=seed)
+        guards.append(guard)
+        return guard
+
+    guards = []
+    old_guard = factory(0)
+    room, host, guest = make_room(old_guard)
+    assert old_guard.call("指示", []) == "返事"
+    assert old_guard.usage["calls"] == 1
+    next_room = room.restart(guest, factory)
+    new_model = guards[-1]
+    assert new_model is not old_guard and new_model.client is not old_guard.client
+    assert not new_model.usage
+    with pytest.raises(RuntimeError, match="対戦が終了"):
+        old_guard.call("指示", [])
+    assert new_model.call("指示", []) == "返事"
+    assert new_model.usage["calls"] == 1
+    assert next_room.view(host).can_setup
+
+
+def test_restart_while_tick_resolves_does_not_block_new_match_timer(clock):
+    entered, finish = Event(), Event()
+
+    class SlowGuard(DummyFreeGuard):
+        def respond(self, *args, **kwargs):
+            entered.set()
+            assert finish.wait(5)
+            return super().respond(*args, **kwargs)
+
+    room, host, guest = make_room(SlowGuard(), clock=clock)
+    prepare(room, host, guest)
+    room.submit(host, 1, "attack", "こんにちは")
+    clock.advance(60)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(room.tick)
+        try:
+            assert entered.wait(5)
+            next_room = room.restart(host, new_guard)
+            prepare(next_room, host, guest)
+            clock.advance(60)
+            next_room.tick()
+            assert next_room.status().turn == 2
+            assert not pending.done()
+        finally:
+            finish.set()
+        pending.result(timeout=5)
+    assert room.status().phase == "closed"
+    assert not room.spectate().rounds
+    assert next_room.status().turn == 2

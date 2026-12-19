@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import random
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil
 from secrets import token_urlsafe
 from threading import Lock
@@ -42,6 +43,7 @@ class RoomStatus:
     winner: str | None = None
     quit_by: str | None = None
     completed: bool = False
+    match_id: int = 1
 
 
 @dataclass(frozen=True)
@@ -101,9 +103,11 @@ class PlayerView:
 
 class Room:
     def __init__(self, guard, *, config: GameConfig | None = None, seed: int | None = None,
-                 clock: Callable[[], float] = monotonic, match_log: MatchLog | None = None):
+                 clock: Callable[[], float] = monotonic, match_log: MatchLog | None = None,
+                 match_id: int = 1):
         self._guard = guard
         self._clock = clock
+        self._seed = seed
         self._match_log = match_log
         self._log_finalized = False
         if config is None:
@@ -120,7 +124,7 @@ class Room:
         self._initial_defenses: dict[str, str] = {}
         self._deadlines: dict[str, float] = {}
         self._check_started_at: dict[str, float] = {}
-        self._status = RoomStatus("waiting")
+        self._status = RoomStatus("waiting", match_id=match_id)
         self._rounds: dict[str, list[RoundView]] = {p.name: [] for p in self._game.players}
         self._public_rounds: list[PublicRound] = []
         self._details: dict[str, PlayerDetails] = {}
@@ -137,22 +141,47 @@ class Room:
         """参加者からの終了要求を一度だけ受け付ける。"""
         with self._lock:
             player = self._player(token)
-            status = self._status
-            if status.phase == "closed":
+            if self._status.phase == "closed":
                 return False
-            cancel = getattr(self._guard, "cancel", None)
-            if callable(cancel):
-                cancel()
-            # 推論中に変化するGameを参照せず、先に確定済みのログを保存する。
-            self._finalize_log_locked()
-            self._status = RoomStatus("closed", status.turn, status.event, status.winner,
-                                      quit_by=player.name, completed=status.phase == "finished")
-            self._drafts.clear()
-            self._checking.clear()
-            self._check_started_at.clear()
-            self._deadlines.clear()
-            self._submissions.clear()
+            self._close_locked(player.name, end="quit")
             return True
+
+    def restart(self, token: str, guard_factory: Callable[[int | None], object]) -> Room:
+        """接続済みの参加者を引き継いだ新しい試合を作り、旧試合を終了する。"""
+        with self._lock:
+            player = self._player(token)
+            if self._status.phase == "closed":
+                raise RoomInputError("この試合はすでに終了しています")
+
+            # --seed 指定時も、再現可能な別の乱数系列で新しい候補を選ぶ。
+            seed = None if self._seed is None else random.Random(self._seed).getrandbits(64)
+            guard = guard_factory(seed)
+            if guard is self._guard:
+                raise ValueError("新しい試合には別のGuardが必要です")
+            match_log = self._match_log.next_match(seed) if self._match_log is not None else None
+            next_room = Room(guard, config=self._game.config, seed=seed, clock=self._clock,
+                             match_log=match_log, match_id=self._status.match_id + 1)
+            next_room._players = dict(zip(self._players, next_room._game.players))
+            if len(next_room._players) == 2:
+                next_room._status = replace(next_room._status, phase="preparing")
+
+            # 新しい試合を作れた段階で旧試合を終了する。両者のGame・Guard・ロックは独立する。
+            self._close_locked(player.name, end="restart")
+            next_room._save_log()
+            return next_room
+
+    def _close_locked(self, player_name: str, *, end: str) -> None:
+        cancel = getattr(self._guard, "cancel", None)
+        if callable(cancel):
+            cancel()
+        # 推論中に変化するGameを参照せず、先に確定済みのログを保存する。
+        self._finalize_log_locked(unfinished_end=end)
+        self._status = replace(self._status, phase="closed", quit_by=player_name)
+        self._drafts.clear()
+        self._checking.clear()
+        self._check_started_at.clear()
+        self._deadlines.clear()
+        self._submissions.clear()
 
     def join(self) -> str:
         """空席に参加し、本人確認用のトークンを返す。"""
@@ -164,7 +193,7 @@ class Room:
             token = token_urlsafe(24)
             self._players[token] = self._game.players[len(self._players)]
             if len(self._players) == 2:
-                self._status = RoomStatus("preparing")
+                self._status = replace(self._status, phase="preparing")
             self._save_log()
             return token
 
@@ -421,11 +450,11 @@ class Room:
         self._submissions = {p.name: None for p in self._game.players if p.resting}
         deadline = self._clock() + TURN_SECONDS
         self._deadlines = {p.name: deadline for p in self._game.players if not p.resting}
-        self._status = RoomStatus("input", self._game.turn, event)
+        self._status = RoomStatus("input", self._game.turn, event, match_id=self._status.match_id)
         self._cache_details()
 
     def _claim_turn(self) -> dict[str, Action | None]:
-        self._status = RoomStatus("resolving", self._status.turn, self._status.event)
+        self._status = replace(self._status, phase="resolving")
         return self._submissions.copy()
 
     def _resolve_turns(self, actions: dict[str, Action | None]) -> None:
@@ -439,7 +468,7 @@ class Room:
                 with self._lock:
                     if self._status.phase == "closed":
                         return
-                    self._status = RoomStatus("interrupted", self._status.turn, self._status.event)
+                    self._status = replace(self._status, phase="interrupted")
                     self._drafts.clear()
                     self._save_log(end="error")
                 raise
@@ -449,7 +478,8 @@ class Room:
                 self._publish_result(actions, result)
                 if self._game.is_over():
                     winner = self._game.winners[0].name if len(self._game.winners) == 1 else None
-                    self._status = RoomStatus("finished", result.turn, result.event, winner, completed=True)
+                    self._status = RoomStatus("finished", result.turn, result.event, winner,
+                                              completed=True, match_id=self._status.match_id)
                     self._cache_details()
                     self._save_log(end="finished")
                     return
@@ -467,7 +497,8 @@ class Room:
             self._match_log.save(
                 self._game, self._guard, end=end,
                 extra_settings={"turn_seconds": TURN_SECONDS,
-                                "defense_extension_seconds": DEFENSE_EXTENSION_SECONDS},
+                                "defense_extension_seconds": DEFENSE_EXTENSION_SECONDS,
+                                "match_id": self._status.match_id},
             )
         except OSError:
             logger.exception("対戦ログを保存できませんでした")
@@ -477,14 +508,14 @@ class Room:
         with self._lock:
             self._finalize_log_locked()
 
-    def _finalize_log_locked(self) -> None:
+    def _finalize_log_locked(self, *, unfinished_end: str = "quit") -> None:
         if self._match_log is None or self._log_finalized or not self._players:
             return
         try:
             if self._status.phase == "resolving" or self._checking:
-                self._match_log.finish_last_snapshot("quit")
+                self._match_log.finish_last_snapshot(unfinished_end)
             else:
-                end = {"finished": "finished", "interrupted": "error"}.get(self._status.phase, "quit")
+                end = {"finished": "finished", "interrupted": "error"}.get(self._status.phase, unfinished_end)
                 self._save_log(end=end)
         except OSError:
             logger.exception("対戦ログを保存できませんでした")

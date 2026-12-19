@@ -60,6 +60,7 @@ p { margin: .45rem 0; }
 .notice { border-radius: 7px; padding: 10px 14px; margin: 12px 0; white-space: pre-wrap; overflow-wrap: anywhere; scroll-margin-top: 110px; }
 .error { color: #8e2630; border: 1px solid #e4bcc0; background: #fff1f2; }
 .event { color: #6c4b16; border: 1px solid #ead7ad; background: #fff7e5; }
+.restart-notice { color: #135b5d; border: 1px solid #a4c3c4; background: #e9f5f3; }
 .game-panel { display: grid; gap: 14px; }
 .own-panel { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(0, 2fr); gap: 24px; }
 .secret-card { border-right: 1px solid var(--border); padding-right: 16px; }
@@ -140,7 +141,8 @@ button {
 }
 button:hover:not(:disabled) { background: #12565a; }
 button:disabled { background: #8c9ea6; cursor: default; }
-.quit-button { min-width: 0; padding: 7px 12px; font-size: .85rem; white-space: nowrap; background: #a52c33; }
+.restart-button, .quit-button { min-width: 0; padding: 7px 12px; font-size: .85rem; white-space: nowrap; }
+.quit-button { background: #a52c33; }
 .quit-button:hover:not(:disabled) { background: #84232a; }
 .result-panel { text-align: center; padding: 24px; }
 .result-panel h2 { font-size: 1.65rem; }
@@ -148,9 +150,9 @@ button:disabled { background: #8c9ea6; cursor: default; }
 
 @media (max-width: 650px) {
     .header-inner, main { width: calc(100% - 24px); }
-    .header-inner { gap: 8px; }
+    .header-inner { gap: 8px; flex-wrap: wrap; padding: 8px 0; }
     .header-actions { gap: 6px; }
-    .quit-button { padding: 7px 9px; }
+    .restart-button, .quit-button { padding: 7px 9px; }
     main { margin-top: 12px; }
     .panel { padding: 14px; }
     .own-panel, .history-grid { grid-template-columns: 1fr; }

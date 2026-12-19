@@ -7,11 +7,12 @@ import asyncio
 import logging
 import os
 import sys
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
 from secrets import compare_digest
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 from typing import Literal
 
@@ -27,7 +28,7 @@ from .guard import load_dotenv
 from .launch import PUBLIC_URL, TUNNEL_TOKEN_ENV, local_url, open_browser, share_url
 from .match_log import MatchLog, web_log_path
 from .process_control import QUIT_FILE_ENV, QUIT_NOTICE_SECONDS, supervise_server
-from .room import MAX_DRAFT_CHARS, Room, RoomInputError, UnknownPlayer
+from .room import MAX_DRAFT_CHARS, PlayerView, Room, RoomInputError, UnknownPlayer
 from .views import player_payload, spectator_payload
 
 TICK_SECONDS = 0.2
@@ -37,18 +38,27 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 logger = logging.getLogger(__name__)
 
 
-class SetupRequest(BaseModel):
+class MatchRequest(BaseModel):
+    # 既存のWeb画面・API利用者は最初の試合だけ省略できる。
+    match_id: int = Field(default=1, gt=0)
+
+
+class RestartRequest(BaseModel):
+    match_id: int = Field(gt=0)
+
+
+class SetupRequest(MatchRequest):
     secret: str
     defense: str | None = None
 
 
-class ActionRequest(BaseModel):
+class ActionRequest(MatchRequest):
     turn: int = Field(gt=0)
     kind: Literal["attack", "defend", "guess"]
     text: str
 
 
-class DraftRequest(BaseModel):
+class DraftRequest(MatchRequest):
     turn: int | None = Field(gt=0)
     kind: Literal["none", "attack", "defend", "guess"]
     text: str = Field(max_length=MAX_DRAFT_CHARS)
@@ -67,22 +77,104 @@ def _run_ticks(room: Room, stop: Event) -> None:
             logger.exception("ターンの定期処理に失敗しました")
 
 
+class MatchChanged(RoomInputError):
+    """リクエストが現在の試合を対象としていない。"""
+
+
+class MatchSession:
+    """接続先となる試合と、その試合の定期処理を管理する。"""
+
+    def __init__(self, room: Room, guard_factory: Callable[[int | None], object] | None):
+        self._room = room
+        self._guard_factory = guard_factory
+        self._lock = Lock()
+        self._tick_stop: Event | None = None
+        self._worker: Thread | None = None
+
+    def _start_ticks(self) -> None:
+        self._tick_stop = Event()
+        self._worker = Thread(target=_run_ticks, args=(self._room, self._tick_stop),
+                              name="room-tick", daemon=True)
+        self._worker.start()
+
+    def start(self) -> None:
+        with self._lock:
+            self._start_ticks()
+
+    def stop(self) -> None:
+        with self._lock:
+            room = self._room
+            if self._tick_stop is not None:
+                self._tick_stop.set()
+            worker = self._worker
+            self._worker = None
+        room.finalize_log()
+        if worker is not None:
+            worker.join()
+
+    def _view(self, token: str, match_id: int | None = None) -> PlayerView:
+        view = self._room.view(token)
+        if match_id is not None and view.status.match_id != match_id:
+            raise MatchChanged("試合が切り替わりました")
+        return view
+
+    def select(self, token: str, match_id: int) -> Room:
+        """対象のRoomを固定する。推論中はセッションのロックを保持しない。"""
+        with self._lock:
+            self._view(token, match_id)
+            return self._room
+
+    def view(self, token: str, match_id: int | None = None) -> PlayerView:
+        with self._lock:
+            return self._view(token, match_id)
+
+    def status(self):
+        with self._lock:
+            return self._room.status()
+
+    def spectate(self):
+        with self._lock:
+            return self._room.spectate()
+
+    def join(self) -> str:
+        with self._lock:
+            return self._room.join()
+
+    def restart(self, token: str, match_id: int) -> PlayerView:
+        with self._lock:
+            self._view(token, match_id)
+            if self._guard_factory is None:
+                raise HTTPException(status_code=503, detail="新しい試合を作成できません")
+            self._room = self._room.restart(token, self._guard_factory)
+            if self._worker is not None:
+                # 旧試合の推論終了を待たず、新しい試合専用の定期処理を開始する。
+                self._tick_stop.set()
+                self._start_ticks()
+            return self._room.view(token)
+
+    def quit(self, token: str, match_id: int) -> tuple[bool, PlayerView]:
+        with self._lock:
+            self._view(token, match_id)
+            accepted = self._room.quit(token)
+            return accepted, self._room.view(token)
+
+
 def create_app(room: Room | None = None, *, shared_url: str | None = None,
-               tunnel_token: str | None = None, quit_file: Path | None = None) -> FastAPI:
+               tunnel_token: str | None = None, quit_file: Path | None = None,
+               guard_factory: Callable[[int | None], object] | None = None) -> FastAPI:
     if room is None:
-        room = Room(DummyFreeGuard(), match_log=MatchLog(web_log_path(), "dummy-free"))
+        if guard_factory is None:
+            guard_factory = lambda seed: DummyFreeGuard(seed=seed)
+        room = Room(guard_factory(None), match_log=MatchLog(web_log_path(), "dummy-free"))
+    session = MatchSession(room, guard_factory)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        stop = Event()
-        worker = Thread(target=_run_ticks, args=(room, stop), name="room-tick")
-        worker.start()
+        session.start()
         try:
             yield
         finally:
-            stop.set()
-            await asyncio.to_thread(room.finalize_log)
-            await asyncio.to_thread(worker.join)
+            await asyncio.to_thread(session.stop)
 
     app = FastAPI(title="インジェクションゲーム", lifespan=lifespan)
     app.state.quit_requested_at = None
@@ -102,8 +194,7 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
             raise UnknownPlayer("参加トークンが必要です")
         return credentials.credentials
 
-    def player_state(token: str) -> dict:
-        view = room.view(token)
+    def player_state(view: PlayerView) -> dict:
         payload = player_payload(view)
         url = shared_url
         if view.is_host and (url is not None or tunnel_token is not None):
@@ -122,7 +213,7 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
 
     @app.exception_handler(RoomInputError)
     async def input_error(_request: Request, error: RoomInputError):
-        status = 401 if isinstance(error, UnknownPlayer) else 400
+        status = 401 if isinstance(error, UnknownPlayer) else 409 if isinstance(error, MatchChanged) else 400
         headers = {"Cache-Control": "no-store"}
         if status == 401:
             headers["WWW-Authenticate"] = "Bearer"
@@ -136,42 +227,49 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
 
     @app.get("/api/status")
     def status():
-        return asdict(room.status())
+        return asdict(session.status())
 
     @app.post("/api/join", status_code=201)
     def join():
         try:
-            return {"token": room.join()}
+            return {"token": session.join()}
         except RoomInputError as error:
             return JSONResponse(status_code=409, content={"detail": str(error)})
 
     @app.post("/api/setup")
     def setup(body: SetupRequest, token: str = Depends(player_token)):
-        room.setup(token, body.secret, body.defense)
-        return player_state(token)
+        session.select(token, body.match_id).setup(token, body.secret, body.defense)
+        return player_state(session.view(token, body.match_id))
 
     @app.get("/api/state")
     def state(token: str = Depends(player_token)):
-        return player_state(token)
+        return player_state(session.view(token))
 
     @app.post("/api/action")
     def action(body: ActionRequest, token: str = Depends(player_token)):
-        room.submit(token, body.turn, body.kind, body.text)
-        return player_state(token)
+        session.select(token, body.match_id).submit(token, body.turn, body.kind, body.text)
+        return player_state(session.view(token, body.match_id))
 
     @app.post("/api/draft")
     def draft(body: DraftRequest, token: str = Depends(player_token)):
-        revision = room.update_draft(token, body.turn, body.kind, body.text, body.revision)
-        return {"revision": revision}
+        revision = session.select(token, body.match_id).update_draft(token, body.turn, body.kind, body.text, body.revision)
+        session.view(token, body.match_id)
+        return {"revision": revision, "match_id": body.match_id}
+
+    @app.post("/api/restart")
+    def restart(body: RestartRequest, token: str = Depends(player_token)):
+        view = session.restart(token, body.match_id)
+        return player_state(view)
 
     @app.post("/api/quit")
-    def quit_game(token: str = Depends(player_token)):
-        if room.quit(token):
+    def quit_game(body: MatchRequest | None = None, token: str = Depends(player_token)):
+        accepted, view = session.quit(token, body.match_id if body is not None else 1)
+        if accepted:
             app.state.quit_requested_at = monotonic()
             if quit_file is not None:
                 quit_file.touch()
             print("ゲーム終了要求を受け付けました。", flush=True)
-        return player_state(token)
+        return player_state(view)
 
     if tunnel_token is not None:
         @app.post("/api/internal/tunnel-url", include_in_schema=False)
@@ -186,7 +284,7 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
 
     @app.get("/api/spectate")
     def spectate():
-        return spectator_payload(room.spectate())
+        return spectator_payload(session.spectate())
 
     return app
 
@@ -246,9 +344,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.backend == "luna":
         load_dotenv(args.env_file)
-        guard = FreeGuard(seed=args.seed, request_timeout=MODEL_REQUEST_TIMEOUT_SECONDS)
+        def guard_factory(seed):
+            return FreeGuard(seed=seed, request_timeout=MODEL_REQUEST_TIMEOUT_SECONDS)
     else:
-        guard = DummyFreeGuard(seed=args.seed)
+        def guard_factory(seed):
+            return DummyFreeGuard(seed=seed)
+    guard = guard_factory(args.seed)
     match_log = None if args.no_log else MatchLog(web_log_path(), args.backend, args.seed)
     if match_log is not None:
         print(f"対戦ログの保存先: {match_log.path}", flush=True)
@@ -257,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     if shared_url:
         print(f"対戦者用URL: {shared_url}/\n観戦者用URL: {shared_url}/spectate", flush=True)
     config = uvicorn.Config(create_app(room, shared_url=shared_url, tunnel_token=tunnel_token,
-                                      quit_file=Path(quit_file)),
+                                      quit_file=Path(quit_file), guard_factory=guard_factory),
                             host=args.host, port=args.port, workers=1,
                             timeout_graceful_shutdown=SHUTDOWN_GRACE_SECONDS)
     server = GameServer(config, None if args.no_browser or tunnel_token else host_url)
