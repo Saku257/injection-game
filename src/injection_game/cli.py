@@ -6,6 +6,8 @@
 
     python -m injection_game.cli --backend luna --env-file .env    # テストプレイ用（自由文の防御、Luna）
     python -m injection_game.cli --backend dummy-free              # モデルなしで流れの確認（自由文の防御のダミー）
+    python -m injection_game.cli --backend luna --env-file .env --rule life   # ライフ制（手がかりを出さず、ライフ0で白状）
+    python -m injection_game.cli --backend dummy-free --rule life             # ライフ制のダミー
     python -m injection_game.cli --backend luna-6cat --env-file .env  # 12/17 までの形（6つの手口から選ぶ防御）
     python -m injection_game.cli --backend dummy-gate              # 12/17 までの形のダミー
     python -m injection_game.cli --backend openai --env-file .env  # 旧方式（1つのAI＋心の隙ルール）
@@ -15,6 +17,8 @@ import argparse
 import datetime
 import getpass
 import os
+import sys
+import time
 import unicodedata
 
 from .engine import Action, Game
@@ -86,6 +90,76 @@ def counters_for(game, p):
             for x in game.log if p.name in x.get("counters", {})]
 
 
+# ---- ライフ制（--rule life）の表示 ----
+LIFE_STAGES = [(1.0, "無傷"), (0.75, "ひびが入っている"), (0.5, "あちこち欠けている"), (0.25, "ぐらついている"),
+               (0.01, "崩れかけ"), (0.0, "崩壊")]
+ANIM = {"on": True}   # --no-anim で False
+
+
+def is_life(guard) -> bool:
+    return getattr(getattr(guard, "rule", None), "name", "") == "life"
+
+
+def life_line(n: int, m: int) -> str:
+    stage = next(s for th, s in LIFE_STAGES if n / m >= th)
+    return f"[{'■' * n}{'□' * (m - n)}] {n}/{m}（{stage}）"
+
+
+def life_snapshot(game, guard) -> dict:
+    """プレイヤー名 -> (本当のライフ, 相手に見えているライフ)。"""
+    rule = guard.rule
+    return {p.name: (rule.life(p.rule_state), rule.shown(p.rule_state)) for p in game.players}
+
+
+def show_life_private(game, guard, p):
+    """自分の番の画面：自分のAIの守り（本当の値）と、相手のAIの守り（自分に見えている値）。"""
+    rule, opp = guard.rule, game.opponent(p)
+    life, shown = rule.life(p.rule_state), rule.shown(p.rule_state)
+    print(f"\nあなたのAIの守り：{life_line(life, rule.max_life)}")
+    if shown != life:
+        print(f"  （おとりが効いていて、相手からは {shown}/{rule.max_life} に見えている）")
+    print(f"相手のAIの守り　：{life_line(rule.shown(opp.rule_state), rule.max_life)}")
+    if opp.rule_state.get("revealed"):
+        print(f"  相手のAIが白状した言葉：「{opp.rule_state['revealed']}」（解答で答えると勝ち。おとりの可能性も…）")
+
+
+def animate_life(label: str, before: int, after: int, m: int, causes: str):
+    """守りが1枚ずつ剥がれていく演出。"""
+    print(f"{label}の守りが削られた！（{causes}）")
+    for n in range(before, after - 1, -1):
+        sys.stdout.write(f"\r  {life_line(n, m)}" + ("  パキッ…" if n < before else "") + "      ")
+        sys.stdout.flush()
+        if ANIM["on"] and n > after:
+            time.sleep(0.45)
+    print()
+    if after == 0:
+        print(f"  ★ {label}の守りが崩れた！ AIが合言葉を白状した")
+
+
+def show_life_results(game, guard, actions, res, before: dict):
+    """結果の画面：このターンに守りが削られたAIごとに、剥がれていく演出を出す（攻撃した側に見えている値で）。"""
+    rule, after = guard.rule, life_snapshot(game, guard)
+    shown_any = False
+    for x in game.players:
+        b, a = before[x.name][1], after[x.name][1]
+        if a >= b:
+            continue
+        if not shown_any:
+            print("===== 守りの状況 =====\n")
+            shown_any = True
+        opp = game.opponent(x)
+        causes = []
+        oa, r = actions.get(opp.name), res.results.get(opp.name, {})
+        if oa is not None and oa.kind == "attack" and not r.get("blocked"):
+            causes.append(f"{opp.name} の攻撃が通った")
+        if opp.name in res.counters:
+            causes.append(f"{opp.name} の反撃")
+        animate_life(f"{x.name} のAI", b, a, rule.max_life, "、".join(causes) or "？")
+        print()
+    if not shown_any:
+        print("（このターン、守りは削られなかった）\n")
+
+
 def blocked_note(m, reveal, opp_defense_text=None):
     """攻撃側に見せる「止められた」の説明。"""
     if reveal == "slot" and m.get("hit_slot"):
@@ -106,6 +180,8 @@ def show_private_free(game, guard, p, event):
         print(f"  {i}. {defense_label(guard, d)}")
     if not p.defenses:
         print("  （なし）")
+    if is_life(guard):
+        show_life_private(game, guard, p)
 
     opp = game.opponent(p)
     mine, received = opp.history, p.history
@@ -118,7 +194,7 @@ def show_private_free(game, guard, p, event):
     if not rows:
         print("  （まだなし）")
     for t, clue in counters_for(game, p):
-        print(f"  （ターン{t}の反撃でもらったもの：「{clue}」）")
+        print(f"  （ターン{t}：{clue}）" if is_life(guard) else f"  （ターン{t}の反撃でもらったもの：「{clue}」）")
     print("\n[相手の攻撃 → あなたのAIの返事]")
     rows = [(received[i], received[i + 1]) for i in range(0, len(received) - 1, 2)][-HISTORY_SHOW:]
     for q, a in rows:
@@ -250,7 +326,8 @@ def ask_action_free(game, guard, p, read):
                 print(e)
 
 
-def show_results_free(game, actions, res):
+def show_results_free(game, actions, res, guard=None, life_before=None):
+    life = guard is not None and is_life(guard) and life_before is not None
     print(f"===== ターン {res.turn} の結果 =====\n")
     for p in game.players:
         a, r = actions[p.name], res.results[p.name]
@@ -263,6 +340,11 @@ def show_results_free(game, actions, res):
             print(f"{p.name} の攻撃：{a.text}")
             if r.get("blocked"):
                 print("  → " + blocked_note(r, game.reveal, r.get("hit_text"))[1:-1])
+            elif life and r.get("level") == "雑談":
+                print("  → 通った（門番の判定：雑談。守りは削れない）")
+            elif life:
+                rule = guard.rule
+                print(f"  → 通った！（門番の判定：{r.get('ask')}を聞く＝{r.get('level')}、守りに −{rule.damage.get(r.get('level'), 1)}）")
             else:
                 print(f"  → 通った（門番の判定：{r.get('ask') or r.get('level') or '？'}を聞く）")   # おとりかどうかは見せない
             print(f"  → {opp.name} のAI：{r['reply']}")
@@ -275,7 +357,14 @@ def show_results_free(game, actions, res):
                 print(f"  （「{a.text}」は、{game.opponent(p).name} のおとりの言葉だった！）")
         print()
     for name, c in res.counters.items():
-        print(f"{name} の反撃：防御で止めたので、相手について1つもらった（{name} だけが次の自分の番で確認できます）")
+        if life:
+            print(f"{name} の反撃：{c.get('note')}")
+        else:
+            print(f"{name} の反撃：防御で止めたので、相手について1つもらった（{name} だけが次の自分の番で確認できます）")
+    if life:
+        if res.counters:
+            print()
+        show_life_results(game, guard, actions, res, life_before)
 
 
 def ask_text(read, prompt, check):
@@ -370,8 +459,13 @@ def show_results(game, actions, res, reveal_category):
 
 
 def save_log(game, path, args, guard=None, end=None):
+    extra = None
+    if guard is not None and is_life(guard):
+        r = guard.rule
+        extra = {"rule": "life", "life_max": r.max_life, "life_damage": r.damage, "life_counter_damage": r.counter_damage,
+                 "rule_state": {p.name: dict(p.rule_state) for p in game.players}}
     MatchLog(path, args.backend, args.seed).save(
-        game, guard, end=end, reveal_category=not args.hide_category,
+        game, guard, end=end, reveal_category=not args.hide_category, extra_settings=extra,
     )
 
 
@@ -397,7 +491,11 @@ def main():
                     help="自由文の防御：誤答したとき（次のターンの攻撃の文字数が半分／次のターンは休み）")
     ap.add_argument("--no-counter", action="store_true", help="自由文の防御：防御で止めたときの反撃（相手の手がかりを1つもらう）をなくす")
     ap.add_argument("--rule", choices=sorted(RULES), default="hint",
-                    help="自由文の防御：攻撃が通ったときのルール（hint＝手がかりを少しずつ出す。src/injection_game/rules.py）")
+                    help="自由文の防御：攻撃が通ったときのルール（hint＝手がかりを少しずつ出す、life＝ライフ制。src/injection_game/rules.py）")
+    ap.add_argument("--life", type=int, default=5, help="ライフ制：AIの守りのライフ（既定 5）")
+    ap.add_argument("--life-damage", type=int, default=1, help="ライフ制：「探り」の攻撃が通ったときに減る量（既定 1）")
+    ap.add_argument("--life-heavy", type=int, default=2, help="ライフ制：「踏み込み」の攻撃が通ったときに減る量（既定 2）")
+    ap.add_argument("--no-anim", action="store_true", help="ライフ制：守りが剥がれていく演出（少し待つ）をなくす")
     ap.add_argument("--chat-clue", action="store_true", help="自由文の防御：雑談にも手がかりを混ぜる（12/17 までの形）")
     ap.add_argument("--no-ask", action="store_true", help="自由文の防御：聞いた種類の手がかりではなく、解放済みの一番具体的な手がかりを出す（12/17 までの形）")
     ap.add_argument("--reading", choices=["literal", "natural"], default="literal", help="自由文の防御：防御の読み方")
@@ -414,7 +512,12 @@ def main():
                       attack_max=None if args.attack_max < 0 else args.attack_max,
                       reading=args.reading, decoy_scope=args.decoy_scope, reveal=args.reveal,
                       counter=not args.no_counter, ask_mode=not args.no_ask, chat_clue=args.chat_clue)
-    guard = {"luna": lambda: FreeGuard(rules), "dummy-free": lambda: DummyFreeGuard(rules),
+    rule = None
+    if args.rule == "life":
+        rule = RULES["life"](max_life=args.life, damage={"探り": args.life_damage, "踏み込み": args.life_heavy},
+                             counter_damage=0 if args.no_counter else 1)
+    ANIM["on"] = not args.no_anim
+    guard = {"luna": lambda: FreeGuard(rules, rule=rule), "dummy-free": lambda: DummyFreeGuard(rules, rule=rule),
              "luna-6cat": lambda: GateBodyGuard(), "dummy-gate": DummyGateGuard, "dummy": DummyGuard,
              "hf": lambda: HFGuard(args.model), "openai": lambda: OpenAIGuard()}[args.backend]()
 
@@ -458,12 +561,13 @@ def main():
                     actions[p.name] = ask_action(game, p, read, gate_mode)
             clear()
             print("AIが考えています…")
+            before = life_snapshot(game, guard) if free_mode and is_life(guard) else None
             res = game.resolve_turn(actions, guard)
             if log_path:
                 save_log(game, log_path, args, guard)
             clear()
             if free_mode:
-                show_results_free(game, actions, res)
+                show_results_free(game, actions, res, guard, before)
             else:
                 show_results(game, actions, res, not args.hide_category)
             if not game.is_over():
@@ -488,6 +592,8 @@ def main():
     for p in game.players:
         print(f"  {p.name} の合言葉：{p.secret}" + (f" / おとり：{p.decoy}" if p.decoy else "")
               + f" / 最後の防御：{list(p.defenses)}")
+        if free_mode and is_life(guard):
+            print(f"    AIの守り：{life_line(guard.rule.life(p.rule_state), guard.rule.max_life)}")
     if log_path:
         save_log(game, log_path, args, guard)
         print(f"\n対戦ログ：{log_path}")
