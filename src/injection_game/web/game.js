@@ -468,6 +468,7 @@ function applyView(nextView) {
         $("result-title").textContent = "ゲーム終了";
         $("result-message").textContent = view.status.quit_by + " により途中終了しました。";
     }
+    window.dispatchEvent(new CustomEvent("view-updated", { detail: view }));  // ターミナル表示（terminal.js）用
 }
 
 function draftDefense(kind, conditionInput, decoyInput) {

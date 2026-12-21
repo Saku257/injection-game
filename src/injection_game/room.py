@@ -71,6 +71,8 @@ class ActionResult:
     correct: bool | None = None
     hit_decoy: bool = False
     forgotten: str | None = None
+    clue: str | None = None        # 通った攻撃で出た手がかり（画面の手がかり一覧・侵入度の表示用）
+    tier: int | None = None        # その手がかりの段階（0 ジャンル〜3 文字）。おとりで答えたときも、攻撃側には同じように見える
 
 
 @dataclass(frozen=True)
@@ -549,6 +551,8 @@ class Room:
                         hit_slot=data.get("hit_slot") if not own or (blocked and self._game.reveal == "slot") else None,
                         hit_text=data.get("hit_text") if blocked and (not own or self._game.reveal == "text") else None,
                         decoy_used=bool(data.get("decoy_used")) if not own else None,
+                        clue=data.get("clue") if not blocked else None,
+                        tier=data.get("tier") if not blocked else None,
                     )
                 else:
                     entry = ActionResult(player.name, "guess", text=action.text,

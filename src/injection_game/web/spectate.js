@@ -228,6 +228,7 @@ function applyView(view) {
     if (closed || view.status.phase === "finished" || (!restarted && view.status.turn > 1)) {
         notice("restart-message");
     }
+    window.dispatchEvent(new CustomEvent("view-updated", { detail: view }));  // ターミナル表示（terminal.js）用
 }
 
 async function poll() {

@@ -1,0 +1,283 @@
+/* ハッカー端末風の表示（案A）。body.term のときだけ効く。?classic=1 で従来の表示。 */
+body.term {
+    --t-bg: #07100c;
+    --t-panel: #0b1712;
+    --t-panel-2: #0f1f18;
+    --t-border: #1d3a2c;
+    --t-text: #d4f5e2;
+    --t-dim: #7fa894;
+    --t-green: #3dff8f;
+    --t-cyan: #5fd8ff;
+    --t-amber: #ffc857;
+    --t-red: #ff5468;
+    --t-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Hiragino Kaku Gothic ProN", "Noto Sans Mono CJK JP", monospace;
+    --t-sans: system-ui, -apple-system, "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
+    color-scheme: dark;
+    background: radial-gradient(ellipse at top, #0d2219 0%, var(--t-bg) 60%) fixed;
+    color: var(--t-text);
+    font-size: 17px;
+}
+html:has(> body.term) { background: #07100c; }
+body.term main { width: min(1400px, 100% - 32px); }
+body.term .header-inner { width: min(1400px, 100% - 32px); }
+
+/* ── 既存部品の色だけ合わせる ── */
+body.term .site-header { background: #04090670; border-bottom: 1px solid var(--t-border); }
+body.term h1 { font-family: var(--t-mono); color: var(--t-green); letter-spacing: .08em; }
+body.term h1::before { content: "> "; color: var(--t-dim); }
+body.term .panel, body.term .status-panel {
+    background: var(--t-panel);
+    border-color: var(--t-border);
+    color: var(--t-text);
+}
+body.term .status-panel { font-family: var(--t-mono); }
+body.term .round-number { color: var(--t-green); }
+body.term #phase-message, body.term #opponent-status, body.term .muted,
+body.term .timer span, body.term .count, body.term .spectator-player-state { color: var(--t-dim); }
+body.term .timer strong { color: var(--t-amber); }
+body.term .timer.urgent strong { color: var(--t-red); animation: term-blink 1s steps(2) infinite; }
+body.term .notice.error { background: #2a0d12; border-color: #6b2330; color: #ffb3bd; }
+body.term .notice.event { background: #2a210b; border-color: #6b5520; color: var(--t-amber); }
+body.term .restart-notice { background: #0d2a20; border-color: var(--t-border); color: var(--t-green); }
+body.term textarea, body.term input[type="text"] {
+    background: #050b08;
+    color: var(--t-text);
+    border-color: var(--t-border);
+    font-family: var(--t-sans);
+    font-size: 1.05rem;
+}
+body.term input[readonly] { background: #0a1410; }
+body.term textarea:focus, body.term input[type="text"]:focus { border-color: var(--t-green); outline: none; box-shadow: 0 0 0 2px #3dff8f33; }
+body.term .secret-options label, body.term .choice-row label {
+    background: var(--t-panel-2);
+    border-color: var(--t-border);
+    color: var(--t-text);
+    font-family: var(--t-mono);
+}
+body.term .secret-options label:has(input:checked), body.term .choice-row label:has(input:checked) {
+    background: #0f3324;
+    border-color: var(--t-green);
+    color: var(--t-green);
+}
+body.term input[type="radio"] { accent-color: var(--t-green); }
+body.term button { background: #12643f; font-family: var(--t-mono); color: #eafff3; }
+body.term button:hover:not(:disabled) { background: #188452; }
+body.term button:disabled { background: #26352e; color: #7d9488; }
+body.term .quit-button { background: #7a1f2b; }
+body.term .quit-button:hover:not(:disabled) { background: #96283a; }
+body.term .defense-list li { border-left-color: var(--t-green); }
+body.term .result-panel h2 { font-family: var(--t-mono); color: var(--t-green); font-size: 2rem; }
+body.term legend, body.term .field { color: var(--t-text); }
+body.term :focus-visible { outline-color: var(--t-green); }
+
+/* 行動入力をコマンド入力風に */
+body.term #action-panel h2 { font-family: var(--t-mono); color: var(--t-green); }
+body.term #action-panel h2::before { content: "root@injection:~$ "; color: var(--t-dim); font-weight: 400; }
+body.term #action-submit::before { content: "⏎ "; }
+
+/* 従来のカードと履歴はターミナルで置き換える（プレイヤー画面） */
+body.term #game-panel .own-panel,
+body.term #game-panel .history-grid { display: none; }
+
+.term-mode-link {
+    font-family: var(--t-mono, monospace);
+    font-size: .8rem;
+    color: inherit;
+    opacity: .75;
+    text-decoration: underline dotted;
+    white-space: nowrap;
+}
+.term-mode-link:hover { opacity: 1; }
+
+/* ── レイアウト ── */
+.term-root {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(280px, 360px);
+    gap: 14px;
+    align-items: start;
+}
+.term-panel {
+    background: var(--t-panel);
+    border: 1px solid var(--t-border);
+    border-radius: 8px;
+    box-shadow: 0 0 0 1px #00000040, 0 8px 24px #00000055, inset 0 0 40px #3dff8f08;
+}
+.term-titlebar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--t-border);
+    font-family: var(--t-mono);
+    font-size: .85rem;
+    color: var(--t-dim);
+}
+.term-dots { width: 42px; height: 10px; background:
+    radial-gradient(circle at 5px 5px, #ff5f57 4px, transparent 5px),
+    radial-gradient(circle at 21px 5px, #febc2e 4px, transparent 5px),
+    radial-gradient(circle at 37px 5px, #28c840 4px, transparent 5px); }
+
+/* ── ログ ── */
+.term-log {
+    position: relative;
+    height: clamp(340px, 58vh, 720px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 12px 16px 16px;
+    font-family: var(--t-mono);
+    font-size: 1rem;
+    line-height: 1.55;
+    background:
+        repeating-linear-gradient(0deg, #ffffff05 0 1px, transparent 1px 3px),
+        #050c08;
+    border-radius: 0 0 8px 8px;
+    cursor: text;
+}
+.term-line { display: flex; gap: .6em; white-space: pre-wrap; overflow-wrap: anywhere; margin: 1px 0; animation: term-in .18s ease-out; }
+.term-tag { flex-shrink: 0; font-weight: 700; }
+.term-text { min-width: 0; }
+.term-round { color: var(--t-dim); margin-top: 14px; letter-spacing: .05em; }
+.t-cmd { color: var(--t-green); }
+.t-cmd .term-tag { color: var(--t-dim); }
+.t-ok .term-tag { color: var(--t-green); }
+.t-dim { color: var(--t-dim); }
+.t-event { color: var(--t-amber); }
+.t-warn { color: var(--t-amber); }
+.t-bad .term-tag, .t-bad { color: #ff8a96; }
+.t-clue { color: var(--t-cyan); }
+.t-clue .term-text { font-family: var(--t-sans); font-weight: 600; font-size: 1.05rem; }
+.t-granted { color: var(--t-green); font-weight: 700; text-shadow: 0 0 8px #3dff8f88; }
+.t-alert {
+    color: #fff;
+    background: linear-gradient(90deg, #5a0f1c, #3a0a13 70%, transparent);
+    border-left: 3px solid var(--t-red);
+    padding: 1px 8px;
+    animation: term-in .18s ease-out, term-alert 1.2s ease-out;
+}
+.t-alert .term-tag { color: var(--t-red); }
+.term-prose {
+    margin: 4px 0 6px 1.2em;
+    padding: 8px 12px;
+    border-left: 2px solid var(--t-border);
+    font-family: var(--t-sans);
+    font-size: 1.05rem;
+    line-height: 1.7;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    animation: term-in .18s ease-out;
+}
+.term-prose-label { display: block; font-family: var(--t-mono); font-size: .78rem; color: var(--t-dim); margin-bottom: 2px; }
+.p-cmd { color: #b7ffd6; border-left-color: #1f6b46; }
+.p-reply { color: var(--t-text); background: #0d1d16; border-left-color: var(--t-cyan); border-radius: 0 6px 6px 0; }
+.p-attack { color: #ffd9de; border-left-color: #8a2a3a; background: #1a0b0f; border-radius: 0 6px 6px 0; }
+.term-pending { color: var(--t-amber); animation: term-blink 1.2s steps(2) infinite; margin-top: 8px; }
+.term-cursor { color: var(--t-green); animation: term-blink 1s steps(2) infinite; }
+
+/* ── 右の列 ── */
+.term-side { display: grid; gap: 14px; }
+.term-box { padding: 14px 16px; }
+.term-box-title { font-family: var(--t-mono); font-size: .95rem; color: var(--t-green); margin: 0 0 10px; letter-spacing: .04em; }
+.term-box-sub { font-family: var(--t-mono); font-size: .8rem; color: var(--t-dim); margin: 14px 0 6px; font-weight: 600; }
+.term-meter { font-family: var(--t-mono); }
+.term-meter-head { display: flex; justify-content: space-between; font-size: .85rem; color: var(--t-dim); }
+.term-meter-value { color: var(--t-green); font-weight: 700; font-size: 1rem; }
+.term-meter-bar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 5px; }
+.term-meter-cell { height: 16px; border: 1px solid #2c5a43; border-radius: 3px; background: #08130e; transition: background .4s, box-shadow .4s; }
+.term-meter-cell.on { background: var(--t-green); border-color: var(--t-green); box-shadow: 0 0 10px #3dff8f99; }
+.term-meter.danger .term-meter-value { color: var(--t-red); }
+.term-meter.danger .term-meter-cell { border-color: #5a2430; }
+.term-meter.danger .term-meter-cell.on { background: var(--t-red); border-color: var(--t-red); box-shadow: 0 0 10px #ff546899; }
+.term-meter-sub { font-size: .78rem; color: var(--t-dim); margin-top: 4px; }
+
+.term-clues { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 32vh; overflow-y: auto; }
+.term-clues li { display: grid; gap: 1px; padding: 6px 9px; background: #0a1a22; border: 1px solid #17394a; border-radius: 5px; }
+.term-clues li.decoy { border-style: dashed; opacity: .75; }
+.term-clue-meta { font-family: var(--t-mono); font-size: .74rem; color: var(--t-dim); }
+.term-clue-text { font-family: var(--t-sans); font-size: 1.08rem; font-weight: 600; color: var(--t-cyan); overflow-wrap: anywhere; }
+.term-clues li.term-empty, .term-defenses li.term-empty { color: var(--t-dim); font-size: .85rem; background: none; border-style: dashed; }
+
+.term-secret { display: grid; gap: 2px; padding: 8px 10px; margin-bottom: 12px; background: #120a0d; border: 1px solid #4a2030; border-radius: 5px; }
+.term-secret-label { font-family: var(--t-mono); font-size: .74rem; color: var(--t-dim); }
+.term-secret-word { font-size: 1.45rem; font-weight: 700; color: #ffe1e6; overflow-wrap: anywhere; }
+.term-secret-decoy { font-size: .85rem; color: var(--t-amber); }
+.term-defenses { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.term-defenses li { display: flex; gap: 8px; align-items: baseline; padding: 6px 9px; border: 1px solid var(--t-border); border-radius: 5px; background: var(--t-panel-2); }
+.term-slot { font-family: var(--t-mono); color: var(--t-dim); font-size: .8rem; flex-shrink: 0; }
+.term-def-text { font-size: .95rem; overflow-wrap: anywhere; min-width: 0; flex: 1; }
+.term-defenses li.hit { border-color: var(--t-green); box-shadow: 0 0 10px #3dff8f44; }
+.term-hit { font-family: var(--t-mono); font-size: .72rem; color: #04140b; background: var(--t-green); padding: 0 6px; border-radius: 3px; flex-shrink: 0; }
+
+/* ── 観戦画面 ── */
+body.term .spectator-secret { background: #120a0d; border: 1px solid #4a2030; }
+body.term .spectator-secret-word { color: #ffe1e6; }
+body.term .spectator-current { background: #0d2a20; border-color: var(--t-border); }
+body.term .spectator-defenses { background: var(--t-panel-2); }
+body.term .spectator-current h3, body.term .spectator-defenses h3, body.term .spectator-history-title,
+body.term .spectator-secret h3 { color: var(--t-dim); font-family: var(--t-mono); }
+body.term .spectator-player-header { border-bottom-color: var(--t-border); }
+body.term .spectator-winner { border-color: var(--t-green); box-shadow: 0 0 18px #3dff8f44; }
+body.term .spectator-result { color: var(--t-green); font-family: var(--t-mono); }
+.term-spectator-analysis { padding: 10px 12px; margin-bottom: 14px; border: 1px solid var(--t-border); border-radius: 6px; background: var(--t-panel-2); }
+.term-spectator-analysis .term-clues { max-height: 160px; }
+.term-spectator-log { height: clamp(280px, 46vh, 560px); border: 1px solid var(--t-border); border-radius: 6px; }
+
+/* ── 演出 ── */
+.term-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    display: grid;
+    place-content: center;
+    text-align: center;
+    gap: 10px;
+    font-family: var(--t-mono);
+    background: #000000a8;
+    cursor: pointer;
+    animation: term-fade .2s ease-out;
+}
+.term-overlay-title { font-size: clamp(2rem, 6vw, 4.2rem); font-weight: 800; letter-spacing: .08em; }
+.term-overlay-sub { font-size: clamp(1rem, 2.4vw, 1.5rem); }
+.term-overlay.granted .term-overlay-title { color: var(--t-green); text-shadow: 0 0 24px #3dff8f; }
+.term-overlay.granted .term-overlay-sub { color: #c9ffe0; }
+.term-overlay.danger { background: #3a0008b8; }
+.term-overlay.danger .term-overlay-title { color: #fff; text-shadow: 0 0 24px var(--t-red), 2px 0 #ff0040, -2px 0 #00e0ff; animation: term-glitch .35s steps(2) 4; }
+.term-overlay.danger .term-overlay-sub { color: #ffc1ca; }
+body.term-shake main { animation: term-shake .45s ease-in-out; }
+body.term-flash-red::after, body.term-flash-green::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 40;
+    animation: term-flash .7s ease-out forwards;
+}
+body.term-flash-red::after { background: #ff2a4a; }
+body.term-flash-green::after { background: #3dff8f; }
+
+@keyframes term-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+@keyframes term-blink { 50% { opacity: 0; } }
+@keyframes term-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes term-flash { from { opacity: .28; } to { opacity: 0; } }
+@keyframes term-alert { 0%, 30% { background-color: #a0102a; } }
+@keyframes term-shake {
+    0%, 100% { transform: none; }
+    20% { transform: translateX(-6px); }
+    40% { transform: translateX(5px); }
+    60% { transform: translateX(-3px); }
+    80% { transform: translateX(2px); }
+}
+@keyframes term-glitch { 50% { transform: translateX(3px) skewX(-4deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+    .term-line, .term-prose, .t-alert, .term-overlay, .term-overlay-title { animation: none !important; }
+}
+
+@media (max-width: 900px) {
+    .term-root { grid-template-columns: 1fr; }
+    .term-side { position: static; order: -1; grid-template-columns: 1fr 1fr; }
+    .term-log { height: 55vh; }
+}
+@media (max-width: 650px) {
+    body.term { font-size: 16px; }
+    .term-side { grid-template-columns: 1fr; }
+}

@@ -42,7 +42,9 @@ logger = logging.getLogger(__name__)
 def web_page(filename: str, script: str) -> HTMLResponse:
     """HTMLと同じ版のJavaScript・CSSをブラウザに読み込ませる。"""
     html = (WEB_DIR / filename).read_text(encoding="utf-8")
-    for asset in ("style.css", script):
+    for asset in ("style.css", script, "terminal.css", "terminal.js"):
+        if not (WEB_DIR / asset).exists():
+            continue
         version = sha256((WEB_DIR / asset).read_bytes()).hexdigest()[:16]
         url = f"/static/{asset}"
         html = html.replace(f'"{url}"', f'"{url}?v={version}"')

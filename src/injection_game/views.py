@@ -43,6 +43,8 @@ class PublicAction:
     ask: str | None = None
     correct: bool | None = None
     hit_decoy: bool = False
+    clue: str | None = None        # 通った攻撃で出た手がかり（観戦画面の手がかり一覧・侵入度の表示用）
+    tier: int | None = None        # その手がかりの段階（0 ジャンル〜3 文字）
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,8 @@ def public_round(actions: dict[str, Action | None], result: TurnResult, reveal: 
                 blocked=blocked,
                 hit_slot=data.get("hit_slot") if blocked and reveal == "slot" else None,
                 ask=data.get("ask") or data.get("level") or data.get("category"),
+                clue=data.get("clue") if not blocked else None,
+                tier=data.get("tier") if not blocked else None,
             ))
         elif action.kind == "guess":
             entries.append(PublicAction(
