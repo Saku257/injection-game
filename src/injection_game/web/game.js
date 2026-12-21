@@ -12,6 +12,7 @@ let view = null;
 let busy = false;
 let quitting = false;
 let restarting = false;
+let pausePending = false;
 let connected = false;
 let polling = false;
 let pollTimer = null;
@@ -85,6 +86,7 @@ async function connect() {
     resetMatch();
     $("player-name").textContent = "";
     $("restart-game").hidden = true;
+    $("pause-game").hidden = true;
     $("quit-game").hidden = true;
     $("status-panel").hidden = true;
     $("sharing-panel").hidden = true;
@@ -148,7 +150,7 @@ async function refreshState() {
 
 async function poll() {
     if (!polling) return;
-    await refreshState();
+    if (!pausePending) await refreshState();
     if (polling) pollTimer = setTimeout(poll, POLL_MS);
 }
 
@@ -198,6 +200,7 @@ function resetMatch() {
     busy = false;
     quitting = false;
     restarting = false;
+    pausePending = false;
     lastTurn = null;
     displayedRounds = -1;
     displayedCandidates = [];
@@ -236,8 +239,10 @@ function renderStatus() {
     const phase = view.status.phase;
     const input = phase === "input";
     const preparing = phase === "preparing";
-    const timerVisible = input && (view.can_submit || view.checking);
+    const paused = view.status.paused;
+    const timerVisible = input && (view.remaining_seconds > 0 || view.checking);
     $("status-panel").hidden = false;
+    $("status-panel").classList.toggle("is-paused", paused);
     $("round-number").textContent = view.status.turn === null
         ? (phase === "closed" ? "ゲーム終了" : preparing ? "試合準備" : "参加待ち")
         : "ラウンド " + view.status.turn + " / " + view.max_turns;
@@ -253,7 +258,8 @@ function renderStatus() {
         closed: view.status.quit_by + " によりゲームが終了しました。",
     }[phase] || phase;
 
-    if (view.checking) message = "AIが防御を確認しています。";
+    if (paused) message = "一時停止中";
+    else if (view.checking) message = "AIが防御を確認しています。";
     else if (busy && (input || preparing)) message = "提出を処理しています。";
     else if (input && !view.can_submit && !view.player.resting && !view.opponent_ready) {
         message += " 相手の行動を待っています。";
@@ -261,7 +267,7 @@ function renderStatus() {
     $("phase-message").textContent = message;
     $("opponent-status").textContent = preparing
         ? (view.opponent_ready ? "相手：準備完了" : "相手：準備中")
-        : input ? (view.opponent_ready ? "相手：行動確定" : "相手：入力中") : "";
+        : input ? (view.opponent_ready ? "相手：行動確定" : paused ? "相手：一時停止中" : "相手：入力中") : "";
     $("timer").hidden = !timerVisible;
     $("timer").classList.toggle("urgent", view.remaining_seconds <= 10);
     $("remaining-time").textContent = view.remaining_seconds + "秒";
@@ -384,6 +390,9 @@ function updateControls() {
     $("restart-game").hidden = false;
     $("restart-game").disabled = !connected || lifecycleBusy || closed;
     $("restart-game").textContent = restarting ? "やり直し中…" : "最初から";
+    $("pause-game").hidden = false;
+    $("pause-game").disabled = !connected || busy || lifecycleBusy || pausePending || !view.status.can_pause;
+    $("pause-game").textContent = view.status.paused ? "再開" : "一時停止";
     $("quit-game").hidden = false;
     $("quit-game").disabled = !connected || lifecycleBusy || closed;
     $("quit-game").textContent = closed ? "終了済み" : quitting ? "終了中…" : "ゲーム終了";
@@ -408,8 +417,9 @@ function updateControls() {
     $("action-decoy").placeholder = "最大" + view.decoy_limit + "文字";
     if (view.player.decoy) $("action-decoy").value = view.player.decoy;
     $("action-decoy").readOnly = Boolean(view.player.decoy);
-    setDisabled($("action-form"), !connected || busy || lifecycleBusy || !view.can_submit);
-    $("action-submit").textContent = view.checking || busy ? "処理中…" : view.can_submit ? "提出" : "受付終了";
+    setDisabled($("action-form"), !connected || busy || lifecycleBusy || pausePending || !view.can_submit);
+    $("action-submit").textContent = view.status.paused ? "一時停止中"
+        : view.checking || busy ? "処理中…" : view.can_submit ? "提出" : "受付終了";
 }
 
 function applyView(nextView) {
@@ -478,7 +488,7 @@ function draftDefense(kind, conditionInput, decoyInput) {
 }
 
 function draftSnapshot() {
-    if (!view || !connected || busy || quitting || restarting) return null;
+    if (!view || !connected || busy || quitting || restarting || pausePending) return null;
     let kind, text;
     if (view.can_setup) {
         const defenseKind = selected("setup-kind");
@@ -545,7 +555,7 @@ function defenseText(kind, conditionInput, decoyInput) {
 }
 
 async function submit(path, body) {
-    if (busy || quitting || restarting || !connected) return;
+    if (busy || quitting || restarting || pausePending || !connected) return;
     const context = matchContext;
     busy = true;
     clearTimeout(draftTimer);
@@ -567,6 +577,35 @@ async function submit(path, body) {
         if (context !== matchContext) return;
         busy = false;
         renderStatus();
+        updateControls();
+        scheduleDraft();
+    }
+}
+
+async function togglePause() {
+    if (!view?.status.can_pause || !connected || busy || quitting || restarting || pausePending) return;
+    const context = matchContext;
+    const { match_id, turn, paused } = view.status;
+    pausePending = true;
+    stateRequest += 1;
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    showActionError("");
+    updateControls();
+    try {
+        await request("/api/pause", {
+            method: "POST", body: { match_id, turn, paused: !paused },
+            signal: AbortSignal.timeout(5000),
+        });
+    } catch (error) {
+        if (context === matchContext && view.status.phase !== "closed" && error.status !== 409) {
+            showActionError(error.message);
+        }
+    } finally {
+        if (context !== matchContext) return;
+        await refreshState();
+        if (context !== matchContext) return;
+        pausePending = false;
         updateControls();
         scheduleDraft();
     }
@@ -643,7 +682,7 @@ $("setup-form").addEventListener("submit", (event) => {
 
 $("action-form").addEventListener("submit", (event) => {
     event.preventDefault();
-    if (!view?.can_submit || busy || quitting || restarting || !connected) return;
+    if (!view?.can_submit || busy || quitting || restarting || pausePending || !connected) return;
     try {
         const kind = selected("action-kind");
         const text = kind === "defend"
@@ -674,6 +713,7 @@ $("action-form").addEventListener("input", (event) => {
 });
 $("reconnect").addEventListener("click", () => void connect());
 $("restart-game").addEventListener("click", () => void restartGame());
+$("pause-game").addEventListener("click", () => void togglePause());
 $("quit-game").addEventListener("click", () => void quitGame());
 $("copy-client-url").addEventListener("click", () => void copyUrl("client-url"));
 $("copy-spectator-url").addEventListener("click", () => void copyUrl("spectator-url"));

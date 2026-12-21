@@ -15,6 +15,10 @@ const ACTION_LABELS = {
 let historyKey = null;
 let matchId = null;
 let closed = false;
+let status = null;
+let connected = false;
+let pausePending = false;
+let stateRequest = 0;
 
 function setText(id, value) {
     const element = $(id);
@@ -27,7 +31,7 @@ function notice(id, message = "") {
 }
 
 function renderStatus(view) {
-    const { phase, turn, winner, event } = view.status;
+    const { phase, turn, winner, event, paused } = view.status;
     const phaseLabels = {
         waiting: "参加待ち",
         preparing: "試合準備",
@@ -40,15 +44,21 @@ function renderStatus(view) {
 
     setText("round-number", turn === null
         ? phaseLabels[phase] : "ラウンド " + turn + " / " + view.max_turns);
-    setText("phase-message", {
+    $("status-panel").classList.toggle("is-paused", paused);
+    setText("phase-message", paused ? "一時停止中" : ({
         waiting: "対戦者の参加を待っています。",
         preparing: "合言葉と初期防御を設定しています。",
         closed: view.status.quit_by + " によりゲームが終了しました。",
-    }[phase] || phaseLabels[phase] || phase);
+    }[phase] || phaseLabels[phase] || phase));
     const result = phase === "finished" || (phase === "closed" && view.status.completed)
         ? (winner === null ? "引き分け" : winner + " の勝利！") : "";
     notice("spectator-result", result);
     notice("event-message", event ? "イベント「" + event[0] + "」 " + event[1] : "");
+}
+
+function updatePauseControl() {
+    $("pause-game").disabled = !connected || pausePending || !status?.can_pause;
+    setText("pause-game", status?.paused ? "再開" : "一時停止");
 }
 
 function playerState(player, status) {
@@ -67,7 +77,7 @@ function playerState(player, status) {
                 return "行動確定";
             }
             if (player.checking) return "AIが防御を確認中";
-            return player.remaining_seconds > 0 ? "入力中" : "時間切れ";
+            return player.remaining_seconds > 0 ? (status.paused ? "一時停止中" : "入力中") : "時間切れ";
         case "resolving":
             return "結果処理中";
         case "closed":
@@ -108,7 +118,8 @@ function renderCurrentInput(player, status, prefix) {
         return;
     }
     const kind = status.phase === "preparing" && input.kind === "defend" ? "初期防御" : ACTION_LABELS[input.kind];
-    const state = player.checking ? "AIが確認中" : player.submitted ? "提出済み" : "入力中";
+    const state = player.checking ? "AIが確認中" : player.submitted ? "提出済み"
+        : status.paused ? "一時停止中" : "入力中";
     setText(prefix + "-input-label", kind + " · " + state);
     setText(prefix + "-input-text", input.text || (input.kind === "none" ? "初期防御を設定していません。"
         : input.kind === "rest" ? "このラウンドは休みです。"
@@ -210,6 +221,7 @@ function resetMatch(view) {
         $(prefix + "-input-text").scrollTop = 0;
     }
     notice("restart-message", "試合を最初からやり直しました。");
+    notice("pause-error");
 }
 
 function applyView(view) {
@@ -220,8 +232,10 @@ function applyView(view) {
     const restarted = matchId !== null && nextMatchId !== matchId;
     if (restarted) resetMatch(view);
     matchId = nextMatchId;
+    status = view.status;
 
     renderStatus(view);
+    updatePauseControl();
     view.players.forEach((player, index) => renderPlayer(player, view.status, index));
     renderHistory(view);
     closed = view.status.phase === "closed";
@@ -230,7 +244,8 @@ function applyView(view) {
     }
 }
 
-async function poll() {
+async function refreshState() {
+    const requestId = ++stateRequest;
     try {
         const response = await fetch("/api/spectate", {
             cache: "no-store",
@@ -239,13 +254,51 @@ async function poll() {
         });
         if (!response.ok) throw new Error("観戦情報を取得できませんでした。");
         const view = await response.json();
+        if (requestId !== stateRequest) return;
+        connected = true;
         notice("network-error");
         applyView(view);
     } catch (error) {
+        if (requestId !== stateRequest) return;
+        connected = false;
         notice("network-error", "通信できません。再接続を試みています。");
-    } finally {
-        if (!closed) setTimeout(poll, POLL_MS);
+        updatePauseControl();
     }
 }
 
+async function poll() {
+    if (!pausePending) await refreshState();
+    if (!closed) setTimeout(poll, POLL_MS);
+}
+
+async function togglePause() {
+    if (!connected || pausePending || !status?.can_pause) return;
+    const { match_id, turn, paused } = status;
+    pausePending = true;
+    stateRequest += 1;
+    notice("pause-error");
+    updatePauseControl();
+    try {
+        const response = await fetch("/api/pause", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ match_id, turn, paused: !paused }),
+            credentials: "omit",
+            cache: "no-store",
+            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        if (!response.ok) {
+            const data = await response.json().catch(() => null);
+            throw new Error(typeof data?.detail === "string" ? data.detail : "一時停止・再開できませんでした。");
+        }
+    } catch (error) {
+        notice("pause-error", error.message);
+    } finally {
+        await refreshState();
+        pausePending = false;
+        updatePauseControl();
+    }
+}
+
+$("pause-game").addEventListener("click", () => void togglePause());
 void poll();

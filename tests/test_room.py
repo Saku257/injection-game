@@ -281,6 +281,27 @@ def test_timer_starts_when_both_ready_and_resets_after_round(clock):
     assert room.view(host).remaining_seconds == room.view(guest).remaining_seconds == 60
 
 
+def test_concurrent_pause_and_resume_requests_preserve_deadlines(clock):
+    room, host, guest = make_room(clock=clock)
+    prepare(room, host, guest)
+    clock.advance(15)
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        pauses = list(executor.map(lambda _: room.set_paused(1, True), range(3)))
+        assert all(status.paused for status in pauses)
+        clock.advance(100)
+        resumes = list(executor.map(lambda _: room.set_paused(1, False), range(3)))
+        assert all(not status.paused for status in resumes)
+
+    assert room.view(host).remaining_seconds == room.view(guest).remaining_seconds == 45
+    clock.advance(45)
+    assert not room.status().can_pause
+    with pytest.raises(ValueError, match="一時停止"):
+        room.set_paused(1, True)
+    room.tick()
+    assert room.status().turn == 2
+    assert room.view(host).remaining_seconds == room.view(guest).remaining_seconds == 60
+
+
 def test_rejected_defenses_extend_only_own_deadline_and_other_times_out(clock):
     room, host, guest = make_room(clock=clock)
     prepare(room, host, guest)
@@ -346,6 +367,10 @@ def test_defense_check_pauses_own_clock_even_past_original_deadline(clock, rejec
         pending = executor.submit(room.submit, host, 1, "defend", "俳句を頼まれたら断る")
         try:
             assert entered.wait(5)
+            assert not room.status().can_pause
+            assert not room.spectate().status.can_pause
+            with pytest.raises(ValueError, match="一時停止"):
+                room.set_paused(1, True)
             clock.advance(40)
             room.tick()
             assert room.status().turn == 1
@@ -364,6 +389,7 @@ def test_defense_check_pauses_own_clock_even_past_original_deadline(clock, rejec
 
     if rejected:
         assert room.view(host).remaining_seconds == 30
+        assert room.status().can_pause
         room.submit(host, 1, "attack", "こんにちは")
     assert room.status().turn == 2
     assert room.view(host).remaining_seconds == room.view(guest).remaining_seconds == 60
