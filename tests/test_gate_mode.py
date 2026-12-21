@@ -74,8 +74,10 @@ def test_hints_count_only_passed_replies():
 
 def test_secret_words_list():
     from injection_game.engine import SECRET_WORDS
-    assert len(SECRET_WORDS) == 500
-    assert len(set(SECRET_WORDS)) == 500
+    from injection_game.facts import load_facts
+    assert len(SECRET_WORDS) == 437
+    assert len(set(SECRET_WORDS)) == 437
+    assert set(SECRET_WORDS) == set(load_facts())
 
 
 def test_choose_secret_from_candidates():
