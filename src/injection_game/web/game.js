@@ -211,6 +211,8 @@ function resetMatch() {
     resetAction();
     $("result-title").textContent = "";
     $("result-message").textContent = "";
+    $("result-opponent-secret").hidden = true;
+    $("opponent-secret-word").textContent = "";
     $("copy-status").textContent = "";
     notice("action-error");
     notice("restart-message");
@@ -457,6 +459,8 @@ function applyView(nextView) {
         && !(closed && view.status.turn !== null);
     $("action-panel").hidden = !["input", "resolving"].includes(phase);
     $("result-panel").hidden = !["finished", "interrupted", "closed"].includes(phase);
+    $("result-opponent-secret").hidden = !view.opponent_secret;
+    $("opponent-secret-word").textContent = view.opponent_secret ?? "";
     if (phase === "preparing") renderCandidates(view.player.candidates);
 
     renderStatus();

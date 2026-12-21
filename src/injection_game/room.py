@@ -101,6 +101,7 @@ class PlayerView:
     decoy_limit: int
     max_turns: int
     rounds: tuple[RoundView, ...]
+    opponent_secret: str | None = None
 
 
 class Room:
@@ -236,6 +237,7 @@ class Room:
             preparing = self._status.phase == "preparing"
             checking = name in self._checking
             remaining = self._remaining_seconds(name)
+            ended = self._status.turn is not None and self._status.phase in ("finished", "interrupted", "closed")
             return PlayerView(
                 status=self._status_snapshot(),
                 player=self._details[name],
@@ -254,6 +256,7 @@ class Room:
                 decoy_limit=self._game.config.decoy_max_chars,
                 max_turns=self._game.config.max_turns,
                 rounds=tuple(self._rounds[name]),
+                opponent_secret=self._details[opponent].secret if ended else None,
             )
 
     def spectate(self) -> SpectatorView:
