@@ -13,12 +13,15 @@
     <header class="site-header">
         <div class="header-inner">
             <h1>インジェクションゲーム</h1>
-            <span class="player-name">観戦モード</span>
+            <div class="header-actions">
+                <span class="player-name">観戦モード</span>
+                <button id="pause-game" class="pause-button" type="button" disabled>一時停止</button>
+            </div>
         </div>
     </header>
 
     <main>
-        <section class="status-panel" aria-label="試合状況">
+        <section id="status-panel" class="status-panel" aria-label="試合状況">
             <div>
                 <div id="round-number" class="round-number">接続中</div>
                 <div id="phase-message" role="status">対戦サーバーに接続しています。</div>
@@ -26,6 +29,7 @@
             <strong id="spectator-result" class="spectator-result" hidden></strong>
         </section>
         <p id="network-error" class="notice error" role="status" hidden></p>
+        <p id="pause-error" class="notice error" role="alert" hidden></p>
         <p id="restart-message" class="notice restart-notice" role="status" hidden></p>
         <p id="event-message" class="notice event" hidden></p>
 

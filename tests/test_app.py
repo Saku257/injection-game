@@ -92,6 +92,34 @@ def test_http_match_from_join_to_finish():
         assert client.get("/api/spectate").json()["status"]["phase"] == "finished"
 
 
+@pytest.mark.parametrize("winner", ["Player 1", "Player 2", None])
+def test_opponent_secret_revealed_after_match(winner):
+    _, client = client_for(config=GameConfig(max_turns=1))
+    with client:
+        host, guest = join(client), join(client)
+        host_secret = setup(client, host)
+        assert state(client, guest)["opponent_secret"] is None
+        guest_secret = setup(client, guest)
+        assert state(client, host)["opponent_secret"] is None
+        assert state(client, guest)["opponent_secret"] is None
+        host_action = ("guess", guest_secret) if winner == "Player 1" else ("attack", "こんにちは")
+        guest_action = ("guess", host_secret) if winner == "Player 2" else ("attack", "こんにちは")
+        first = submit(client, host, *host_action)
+        assert first.status_code == 200 and first.json()["opponent_secret"] is None
+        result = submit(client, guest, *guest_action)
+        assert result.status_code == 200
+        assert result.json()["status"]["phase"] == "finished"
+        assert result.json()["status"]["winner"] == winner
+        assert result.json()["opponent_secret"] == host_secret
+        assert state(client, host)["opponent_secret"] == guest_secret
+        assert state(client, guest)["opponent_secret"] == host_secret
+
+        restarted = client.post("/api/restart", headers=host, json={"match_id": 1})
+        assert restarted.status_code == 200
+        assert restarted.json()["opponent_secret"] is None
+        assert state(client, guest)["opponent_secret"] is None
+
+
 def test_player_page_and_static_assets():
     _, client = client_for()
     with client:
@@ -102,12 +130,15 @@ def test_player_page_and_static_assets():
         assert 'id="client-url"' in page.text and 'id="spectator-url"' in page.text
         assert 'id="quit-game"' in page.text
         assert 'id="restart-game"' in page.text
+        assert 'id="pause-game"' in page.text
+        assert 'id="result-opponent-secret" hidden' in page.text
         assert '/static/game.js' in page.text and '/static/style.css' in page.text
         assert client.get("/static/style.css").status_code == 200
         assert "text/css" in client.get("/static/style.css").headers["Content-Type"]
         assert client.get("/static/game.js").status_code == 200
         assert "/api/action" in client.get("/static/game.js").text
         assert "/api/restart" in client.get("/static/game.js").text
+        assert "/api/pause" in client.get("/static/game.js").text
         assert client.get("/api/status").json()["phase"] == "waiting"
 
 
@@ -177,10 +208,12 @@ def test_spectator_page_and_assets_do_not_consume_seats():
         assert 'id="player-1-history"' in page.text and 'id="player-2-history"' in page.text
         assert 'id="player-1-secret"' in page.text and 'id="player-2-decoy"' in page.text
         assert 'id="restart-message"' in page.text
+        assert 'id="pause-game"' in page.text
         assert '/static/spectate.js' in page.text and '/static/style.css' in page.text
         script = client.get("/static/spectate.js")
         assert script.status_code == 200
         assert '"/api/spectate"' in script.text
+        assert '"/api/pause"' in script.text
         assert '"/api/join"' not in script.text
         assert not any(player["joined"] for player in client.get("/api/spectate").json()["players"])
         host = join(client)
@@ -313,6 +346,71 @@ def test_draft_api_authentication_and_spectator_visibility():
         assert not state(client, host)["rounds"]
 
 
+def test_pause_api_freezes_both_clocks_and_preserves_input():
+    clock = Clock()
+    room, client = client_for(clock=clock)
+    body = {"match_id": 1, "turn": 1, "paused": True}
+    with client:
+        assert client.post("/api/pause", json=body).status_code == 400
+        host, guest = prepare(client)
+        assert state(client, host)["status"]["can_pause"]
+        clock.now += 12.5
+        draft = {"turn": 1, "kind": "attack", "text": "下書き",
+                 "revision": state(client, host)["draft_revision"]}
+        assert client.post("/api/draft", headers=host, json=draft).status_code == 200
+
+        response = client.post("/api/pause", json=body)
+        assert response.status_code == 200 and response.json()["paused"]
+        clock.now += 100
+        room.tick()
+        assert client.post("/api/pause", headers=guest, json=body).json()["paused"]
+        for player in (host, guest):
+            view = state(client, player)
+            assert view["status"]["paused"] and view["status"]["can_pause"]
+            assert view["remaining_seconds"] == 48
+            assert not view["can_submit"]
+        public = client.get("/api/spectate").json()
+        assert public["status"]["paused"]
+        assert [p["remaining_seconds"] for p in public["players"]] == [48, 48]
+        assert public["players"][0]["current_input"]["text"] == "下書き"
+        assert submit(client, host, "attack", "こんにちは").status_code == 400
+        assert client.post("/api/draft", headers=host, json={**draft, "revision": draft["revision"] + 1}).status_code == 400
+
+        resume = {**body, "paused": False}
+        assert not client.post("/api/pause", headers=host, json=resume).json()["paused"]
+        clock.now += 10
+        assert not client.post("/api/pause", json=resume).json()["paused"]
+        assert state(client, host)["remaining_seconds"] == 38
+        assert submit(client, host, "attack", "こんにちは").status_code == 200
+        assert client.post("/api/pause", json=body).json()["paused"]
+        clock.now += 100
+        room.tick()
+        assert state(client, host)["remaining_seconds"] == 0
+        assert state(client, guest)["remaining_seconds"] == 38
+        assert not client.post("/api/pause", json=resume).json()["paused"]
+        clock.now += 37.5
+        room.tick()
+        assert room.status().turn == 2
+        assert client.post("/api/pause", json=body).status_code == 400
+        assert state(client, guest)["remaining_seconds"] == 60
+
+
+def test_pause_is_cleared_on_restart_and_quit():
+    _, client = client_for()
+    body = {"match_id": 1, "turn": 1, "paused": True}
+    with client:
+        host, guest = prepare(client)
+        assert client.post("/api/pause", json=body).json()["paused"]
+        restarted = client.post("/api/restart", headers=host, json={"match_id": 1}).json()
+        assert not restarted["status"]["paused"]
+        assert client.post("/api/pause", json=body).status_code == 409
+        setup(client, host)
+        setup(client, guest)
+        assert client.post("/api/pause", json={**body, "match_id": 2}).json()["paused"]
+        closed = client.post("/api/quit", headers=guest, json={"match_id": 2}).json()
+        assert not closed["status"]["paused"] and not closed["status"]["can_pause"]
+
+
 def test_quit_api_authentication_notification_and_duplicate(tmp_path):
     room = Room(DummyFreeGuard(seed=0))
     signal_file = tmp_path / "quit"
@@ -328,6 +426,8 @@ def test_quit_api_authentication_notification_and_duplicate(tmp_path):
         status = response.json()["status"]
         assert status["phase"] == "closed" and status["quit_by"] == "Player 2"
         assert not status["completed"] and status["winner"] is None
+        assert response.json()["opponent_secret"] == state(client, host)["player"]["secret"]
+        assert state(client, host)["opponent_secret"] == state(client, guest)["player"]["secret"]
         assert state(client, host)["status"] == status
         assert client.get("/api/spectate").json()["status"] == status
         assert all(p["current_input"] is None for p in client.get("/api/spectate").json()["players"])
@@ -342,7 +442,9 @@ def test_quit_while_waiting():
     _, client = client_for()
     with client:
         host = join(client)
-        assert client.post("/api/quit", headers=host).json()["status"]["phase"] == "closed"
+        closed = client.post("/api/quit", headers=host).json()
+        assert closed["status"]["phase"] == "closed"
+        assert closed["opponent_secret"] is None
         assert client.get("/api/spectate").json()["status"]["quit_by"] == "Player 1"
 
 
@@ -537,6 +639,9 @@ def test_state_available_while_inference_blocks():
                 assert entered.wait(5)
                 view = executor.submit(state, client, host).result(timeout=2)
                 assert view["status"]["phase"] == "resolving"
+                assert view["opponent_secret"] is None
+                assert not view["status"]["can_pause"]
+                assert client.post("/api/pause", json={"match_id": 1, "turn": 1, "paused": True}).status_code == 400
                 assert not view["rounds"]
                 public = client.get("/api/spectate").json()
                 assert public["status"]["phase"] == "resolving"
@@ -562,6 +667,7 @@ def test_internal_error_is_not_returned_to_client():
         assert response.status_code == 500
         assert "private API error detail" not in response.text
         assert state(client, host)["status"]["phase"] == "interrupted"
+        assert state(client, host)["opponent_secret"] == state(client, guest)["player"]["secret"]
 
 
 def test_luna_guard_through_http_and_log(tmp_path):

@@ -60,6 +60,12 @@ class RestartRequest(BaseModel):
     match_id: int = Field(gt=0)
 
 
+class PauseRequest(BaseModel):
+    match_id: int = Field(gt=0)
+    turn: int = Field(gt=0)
+    paused: bool
+
+
 class SetupRequest(MatchRequest):
     secret: str
     defense: str | None = None
@@ -152,6 +158,12 @@ class MatchSession:
     def join(self) -> str:
         with self._lock:
             return self._room.join()
+
+    def set_paused(self, match_id: int, turn: int, paused: bool):
+        with self._lock:
+            if self._room.status().match_id != match_id:
+                raise MatchChanged("試合が切り替わりました")
+            return self._room.set_paused(turn, paused)
 
     def restart(self, token: str, match_id: int) -> PlayerView:
         with self._lock:
@@ -275,6 +287,11 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
     def restart(body: RestartRequest, token: str = Depends(player_token)):
         view = session.restart(token, body.match_id)
         return player_state(view)
+
+    @app.post("/api/pause")
+    def pause(body: PauseRequest):
+        # 観戦者もデモの進行を操作できるよう、参加トークンは要求しない。
+        return asdict(session.set_paused(body.match_id, body.turn, body.paused))
 
     @app.post("/api/quit")
     def quit_game(body: MatchRequest | None = None, token: str = Depends(player_token)):

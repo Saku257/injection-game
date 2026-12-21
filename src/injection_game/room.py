@@ -44,6 +44,8 @@ class RoomStatus:
     quit_by: str | None = None
     completed: bool = False
     match_id: int = 1
+    paused: bool = False
+    can_pause: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,7 @@ class PlayerView:
     decoy_limit: int
     max_turns: int
     rounds: tuple[RoundView, ...]
+    opponent_secret: str | None = None
 
 
 class Room:
@@ -125,6 +128,7 @@ class Room:
         self._draft_revisions = {p.name: 0 for p in self._game.players}
         self._initial_defenses: dict[str, str] = {}
         self._deadlines: dict[str, float] = {}
+        self._paused_at: float | None = None
         self._check_started_at: dict[str, float] = {}
         self._status = RoomStatus("waiting", match_id=match_id)
         self._rounds: dict[str, list[RoundView]] = {p.name: [] for p in self._game.players}
@@ -137,7 +141,33 @@ class Room:
 
     def status(self) -> RoomStatus:
         with self._lock:
-            return self._status
+            return self._status_snapshot()
+
+    def _can_pause(self, now: float) -> bool:
+        return (self._status.phase == "input" and not self._checking
+                and any(deadline > now for deadline in self._deadlines.values()))
+
+    def _status_snapshot(self) -> RoomStatus:
+        paused = self._paused_at is not None
+        now = self._paused_at if paused else self._clock()
+        return replace(self._status, paused=paused, can_pause=self._can_pause(now))
+
+    def set_paused(self, turn: int, paused: bool) -> RoomStatus:
+        """現在の入力時間を停止・再開する。同じ状態への再要求は時間を変更しない。"""
+        with self._lock:
+            if self._status.phase != "input" or self._status.turn != turn:
+                raise RoomInputError("このターンは一時停止・再開できません")
+            now = self._clock()
+            if not self._can_pause(self._paused_at if self._paused_at is not None else now):
+                raise RoomInputError("現在は一時停止・再開できません")
+            if paused and self._paused_at is None:
+                self._paused_at = now
+            elif not paused and self._paused_at is not None:
+                elapsed = now - self._paused_at
+                for name in self._deadlines:
+                    self._deadlines[name] += elapsed
+                self._paused_at = None
+            return self._status_snapshot()
 
     def quit(self, token: str) -> bool:
         """参加者からの終了要求を一度だけ受け付ける。"""
@@ -183,6 +213,7 @@ class Room:
         self._checking.clear()
         self._check_started_at.clear()
         self._deadlines.clear()
+        self._paused_at = None
         self._submissions.clear()
 
     def join(self) -> str:
@@ -208,15 +239,17 @@ class Room:
             preparing = self._status.phase == "preparing"
             checking = name in self._checking
             remaining = self._remaining_seconds(name)
+            ended = self._status.turn is not None and self._status.phase in ("finished", "interrupted", "closed")
             return PlayerView(
-                status=self._status,
+                status=self._status_snapshot(),
                 player=self._details[name],
                 is_host=player is self._game.players[0],
                 draft_revision=self._draft_revisions[name],
                 ready=name in self._ready,
                 opponent_ready=opponent in (self._ready if preparing else self._submissions),
                 can_setup=preparing and name not in self._ready and not checking,
-                can_submit=self._status.phase == "input" and remaining > 0 and not checking,
+                can_submit=(self._status.phase == "input" and remaining > 0 and not checking
+                            and self._paused_at is None),
                 checking=checking,
                 remaining_seconds=remaining,
                 attack_limit=self._attack_limits[name],
@@ -225,6 +258,7 @@ class Room:
                 decoy_limit=self._game.config.decoy_max_chars,
                 max_turns=self._game.config.max_turns,
                 rounds=tuple(self._rounds[name]),
+                opponent_secret=self._details[opponent].secret if ended else None,
             )
 
     def spectate(self) -> SpectatorView:
@@ -247,7 +281,7 @@ class Room:
                 )
                 for player in self._game.players
             )
-            return SpectatorView(self._status, players, self._game.config.max_turns,
+            return SpectatorView(self._status_snapshot(), players, self._game.config.max_turns,
                                  tuple(self._public_rounds))
 
     def _spectator_input(self, name: str) -> PublicInput | None:
@@ -272,7 +306,8 @@ class Room:
             name = player.name
             if self._status.phase == "preparing" and turn is None:
                 allowed = name not in self._ready and kind in ("none", "defend")
-            elif self._status.phase == "input" and turn == self._status.turn:
+            elif (self._status.phase == "input" and turn == self._status.turn
+                  and self._paused_at is None):
                 allowed = (name not in self._submissions and self._remaining_seconds(name) > 0
                            and kind in ("attack", "defend", "guess"))
             else:
@@ -336,6 +371,8 @@ class Room:
             player = self._player(token)
             if self._status.phase != "input" or self._status.turn != turn:
                 raise RoomInputError("このターンは入力を受け付けていません")
+            if self._paused_at is not None:
+                raise RoomInputError("ゲームは一時停止中です")
             if player.name in self._submissions:
                 raise RoomInputError("このターンの行動は確定済みです")
             if player.name in self._checking:
@@ -383,7 +420,7 @@ class Room:
     def tick(self) -> None:
         """入力締切を確認し、両者の行動が確定したら結果を処理する。"""
         with self._lock:
-            if self._status.phase != "input":
+            if self._status.phase != "input" or self._paused_at is not None:
                 return
             now = self._clock()
             for name, deadline in tuple(self._deadlines.items()):
@@ -400,7 +437,8 @@ class Room:
         deadline = self._deadlines.get(name)
         if self._status.phase != "input" or deadline is None:
             return 0
-        now = self._check_started_at.get(name, self._clock())
+        now = self._paused_at if self._paused_at is not None else self._clock()
+        now = self._check_started_at.get(name, now)
         return max(0, ceil(deadline - now))
 
     def _player(self, token: str) -> Player:
