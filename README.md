@@ -241,6 +241,17 @@ python -m pytest
 
 （名前は決まったら書く）
 
+## 素材のクレジット
+
+Web版の警告音に、OtoLogic の効果音を使っています（ファイルは `src/injection_game/web/sounds/`）。
+
+- 「Warning-Siren05-01 (Fast-Mid)」：OtoLogic（https://otologic.jp） [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ja)
+- 「Warning-Siren01-1」：OtoLogic（https://otologic.jp） [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ja)
+
+どちらもゲームの中で、長さを切り詰めたり、合成した低音と重ねたりして使っています（一部加工）。
+そのほかの効果音とBGMは、ブラウザの Web Audio でその場で合成したものです。
+文字のフォント DotGothic16 は SIL Open Font License 1.1（`src/injection_game/web/fonts/OFL.txt`）です。
+
 ## 安全面
 
 秘密は無害な単語だけを使う。危険な情報を引き出すジェイルブレイクは扱わない。攻撃する相手は自分たちで用意したAIだけ。

@@ -130,6 +130,7 @@ body.term .term-fbar button:disabled { opacity: .35; background: transparent; }
 body.term .term-fbar .quit-button { color: #ff9aa8; }
 .term-fkey:has(button[hidden]) { display: none; }
 .term-mode-link { font-size: .75rem; color: #5f8f72; }
+.term-credit { margin-left: auto; font-size: .7rem; color: #5f8f72; text-shadow: none; }
 
 /* ── 状況の1行（HUD） ── */
 body.term .status-panel {
