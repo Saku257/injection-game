@@ -10,11 +10,12 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from math import ceil
 from secrets import token_urlsafe
-from threading import Lock
+from threading import Condition, Lock, Thread
 from time import monotonic
 
+from .cpu_player import CPU_MODELS, CPUModel, CPUModelUnavailable, CPUPlayer, DummyCPUPlayer, ModelCPUPlayer
 from .engine import MODES, Action, Game, GameConfig, Player, TurnResult, apply_mode, apply_mode_rules, run_jobs
-from .free_guard import make_defense, split_defense
+from .free_guard import FreeGuard, make_defense, split_defense
 from .match_log import MatchLog
 from .views import PublicInput, PublicRound, SpectatorPlayer, SpectatorView, public_round
 
@@ -121,12 +122,22 @@ class PlayerView:
     initial_defenses: int = 1              # 試合の前に書ける防御の数
     opponent_genre: str | None = None      # 相手の合言葉のジャンル（5分モードでは最初から見せる）
     event_lost: str | None = None          # このターンの停電で消えた、自分の防御
+    solo: bool = False
+    cpu_model: CPUModel | None = None
+    cpu_model_error: str | None = None
 
 
 class Room:
     def __init__(self, guard, *, config: GameConfig | None = None, seed: int | None = None,
                  clock: Callable[[], float] = monotonic, match_log: MatchLog | None = None,
-                 match_id: int = 1):
+                 match_id: int = 1, solo: bool = False,
+                 cpu_factory: Callable[[], CPUPlayer] | None = None):
+        self.solo = solo
+        self._cpu_token: str | None = None
+        self._cpu_factory = cpu_factory
+        self._cpu: CPUPlayer | None = None
+        self._cpu_model: CPUModel | None = None
+        self._cpu_model_error: str | None = None
         self._guard = guard
         self._clock = clock
         self._seed = seed
@@ -156,6 +167,7 @@ class Room:
         self._details: dict[str, PlayerDetails] = {}
         self._attack_limits: dict[str, int] = {}
         self._lock = Lock()
+        self._resume = Condition(self._lock)
         # 同時に呼んでよい門番（Luna）なら、2人分の処理を同時に進める。そうでなければ1つずつ
         self._parallel = bool(getattr(guard, "parallel_safe", False))
         self._guard_lock = nullcontext() if self._parallel else Lock()
@@ -192,6 +204,7 @@ class Room:
                 for name in self._deadlines:
                     self._deadlines[name] += elapsed
                 self._paused_at = None
+                self._resume.notify_all()
             return self._status_snapshot()
 
     def quit(self, token: str) -> bool:
@@ -217,14 +230,18 @@ class Room:
                 raise ValueError("新しい試合には別のGuardが必要です")
             match_log = self._match_log.next_match(seed) if self._match_log is not None else None
             next_room = Room(guard, config=self._game.config, seed=seed, clock=self._clock,
-                             match_log=match_log, match_id=self._status.match_id + 1)
+                             match_log=match_log, match_id=self._status.match_id + 1,
+                             solo=self.solo, cpu_factory=self._cpu_factory)
             next_room._players = dict(zip(self._players, next_room._game.players))
+            next_room._cpu_token = self._cpu_token
             if len(next_room._players) == 2:
-                next_room._status = replace(next_room._status, phase="preparing")
+                phase = "selecting_cpu" if self.solo else "preparing"
+                next_room._status = replace(next_room._status, phase=phase)
 
             # 新しい試合を作れた段階で旧試合を終了する。両者のGame・Guard・ロックは独立する。
             self._close_locked(player.name, end="restart")
-            next_room._save_log()
+            with next_room._lock:
+                next_room._save_log()
             return next_room
 
     def _close_locked(self, player_name: str, *, end: str) -> None:
@@ -240,6 +257,7 @@ class Room:
         self._deadlines.clear()
         self._paused_at = None
         self._submissions.clear()
+        self._resume.notify_all()
 
     def join(self) -> str:
         """空席に参加し、本人確認用のトークンを返す。"""
@@ -250,53 +268,96 @@ class Room:
                 raise RoomInputError("すでに2人が参加しています")
             token = token_urlsafe(24)
             self._players[token] = self._game.players[len(self._players)]
+            if self.solo:
+                # CPUの参加トークンはサーバー内で管理する。
+                self._cpu_token = token_urlsafe(24)
+                self._players[self._cpu_token] = self._game.players[1]
             if len(self._players) == 2:
-                self._status = replace(self._status, phase="preparing")
+                phase = "selecting_cpu" if self.solo else "preparing"
+                self._status = replace(self._status, phase=phase)
             self._save_log()
             return token
+
+    def select_cpu_model(self, token: str, model: CPUModel) -> None:
+        """ホストがCPUのモデルを確定したら、試合準備を開始する。"""
+        with self._lock:
+            player = self._player(token)
+            if not self.solo or player is not self._game.players[0]:
+                raise RoomInputError("CPUのモデルを選択できません")
+            if model not in CPU_MODELS:
+                raise RoomInputError("CPUのモデルが無効です")
+            if self._status.phase == "closed":
+                raise RoomInputError("ゲームは終了しました")
+            if self._cpu_model == model:
+                return
+            if self._status.phase != "selecting_cpu":
+                raise RoomInputError("CPUのモデルは確定済みです")
+            if self._cpu_factory is not None:
+                self._cpu = self._cpu_factory()
+            elif isinstance(self._guard, FreeGuard):
+                self._cpu = ModelCPUPlayer(self._guard, model)
+            else:
+                # ダミーモードでも同じ画面遷移を試せるようにする。
+                self._cpu = DummyCPUPlayer()
+            self._cpu_model = model
+            self._cpu_model_error = None
+            self._status = replace(self._status, phase="preparing")
+            self._save_log()
+            self._start_cpu_locked()
 
     def view(self, token: str) -> PlayerView:
         """本人向けの情報と確定済みの結果。推論中は直前の状態を表示する。"""
         with self._lock:
-            player = self._player(token)
-            name = player.name
-            opponent = self._game.opponent(player).name
-            preparing = self._status.phase == "preparing"
-            checking = name in self._checking
-            remaining = self._remaining_seconds(name)
-            ended = self._status.turn is not None and self._status.phase in ("finished", "interrupted", "closed")
-            return PlayerView(
-                status=self._status_snapshot(),
-                player=self._details[name],
-                is_host=player is self._game.players[0],
-                draft_revision=self._draft_revisions[name],
-                ready=name in self._ready,
-                opponent_ready=opponent in (self._ready if preparing else self._submissions),
-                can_setup=preparing and name not in self._ready and not checking,
-                can_submit=(self._status.phase == "input" and remaining > 0 and not checking
-                            and self._paused_at is None),
-                checking=checking,
-                remaining_seconds=remaining,
-                attack_limit=self._attack_limits[name],
-                defense_limit=self._game.config.defense_max_chars,
-                defense_slots=self._game.config.defense_slots,
-                decoy_limit=self._game.config.decoy_max_chars,
-                max_turns=self._game.config.max_turns,
-                rounds=tuple(self._rounds[name]),
-                opponent_secret=self._details[opponent].secret if ended else None,
-                decoys_enabled=self._game.config.decoys_enabled,
-                can_toggle_decoys=self._can_toggle_decoys(),
-                mode=self._game.config.mode,
-                turn_seconds=self._game.config.turn_seconds,
-                final_seconds=self._game.config.final_seconds or self._game.config.turn_seconds,
-                final_turn=self._status.phase == "input" and self._game.is_final_guess_turn(),
-                initial_defenses=self._game.config.initial_defenses,
-                opponent_genre=self._game.known_genres.get(name),
-                event_lost=self._game.event_lost.get(name) if self._status.event else None,
-            )
+            return self._view_locked(token)
+
+    def _view_locked(self, token: str) -> PlayerView:
+        player = self._player(token)
+        name = player.name
+        opponent = self._game.opponent(player).name
+        preparing = self._status.phase == "preparing"
+        checking = name in self._checking
+        remaining = self._remaining_seconds(name)
+        ended = self._status.turn is not None and self._status.phase in ("finished", "interrupted", "closed")
+        return PlayerView(
+            status=self._status_snapshot(),
+            player=self._details[name],
+            is_host=player is self._game.players[0],
+            draft_revision=self._draft_revisions[name],
+            ready=name in self._ready,
+            opponent_ready=opponent in (self._ready if preparing else self._submissions),
+            can_setup=preparing and name not in self._ready and not checking,
+            can_submit=(self._status.phase == "input" and remaining > 0 and not checking
+                        and self._paused_at is None),
+            checking=checking,
+            remaining_seconds=remaining,
+            attack_limit=self._attack_limits[name],
+            defense_limit=self._game.config.defense_max_chars,
+            defense_slots=self._game.config.defense_slots,
+            decoy_limit=self._game.config.decoy_max_chars,
+            max_turns=self._game.config.max_turns,
+            rounds=tuple(self._rounds[name]),
+            opponent_secret=self._details[opponent].secret if ended else None,
+            decoys_enabled=self._game.config.decoys_enabled,
+            can_toggle_decoys=self._can_toggle_decoys(),
+            mode=self._game.config.mode,
+            turn_seconds=self._game.config.turn_seconds,
+            final_seconds=self._game.config.final_seconds or self._game.config.turn_seconds,
+            final_turn=self._status.phase == "input" and self._game.is_final_guess_turn(),
+            initial_defenses=self._game.config.initial_defenses,
+            opponent_genre=self._game.known_genres.get(name),
+            event_lost=self._game.event_lost.get(name) if self._status.event else None,
+            solo=self.solo,
+            cpu_model=self._cpu_model,
+            cpu_model_error=self._cpu_model_error,
+        )
 
     def _can_toggle_decoys(self) -> bool:
-        return self._status.phase == "preparing" and not self._ready and not self._checking
+        if self._status.phase != "preparing":
+            return False
+        busy = self._ready | self._checking
+        if self.solo:
+            busy = busy - {self._game.players[1].name}      # CPU はすぐ準備を終えるので、待たずに切り替えられるようにする
+        return not busy
 
     def set_decoys(self, token: str, enabled: bool) -> None:
         """「おとり有り／無し」を切り替える。準備中で、まだどちらも準備完了していないときだけ。"""
@@ -305,6 +366,21 @@ class Room:
             if not self._can_toggle_decoys():
                 raise RoomInputError("おとり有り／無しは、2人とも準備完了する前にだけ切り替えられます")
             self._game.config.decoys_enabled = bool(enabled)
+            if self.solo and not enabled:
+                self._drop_cpu_decoys()
+
+    def _drop_cpu_decoys(self) -> None:
+        """1人プレイで、CPU が準備を終えたあとに「おとりなし」にしたとき、CPU の初期防御からおとりを外す。"""
+        cpu = self._game.players[1]
+        kept = [d for d in cpu.defenses if split_defense(d)[0] != "decoy"]
+        cpu.defenses.clear()
+        cpu.defenses.extend(kept)
+        cpu.decoy = None
+        if cpu.defenses:
+            self._initial_defenses[cpu.name] = "\n".join(cpu.defenses)
+        else:
+            self._initial_defenses.pop(cpu.name, None)
+        self._cache_details()
 
     def set_mode(self, token: str, mode: str) -> None:
         """「ふつう／5分モード」を切り替える。準備中で、まだどちらも準備完了していないときだけ。"""
@@ -457,7 +533,8 @@ class Room:
                 self._setup_deadline = None
                 self._game.reveal_genres(self._guard)
                 self._start_turn()
-            elif self._game.config.setup_seconds is not None:
+            elif self._game.config.setup_seconds is not None and not (self.solo and player is self._game.players[1]):
+                # CPU が先に準備を終えても、人の準備時間は数え始めない
                 self._setup_deadline = self._clock() + self._game.config.setup_seconds
             self._save_log()
 
@@ -494,6 +571,10 @@ class Room:
         action = Action(kind, text.strip())
         with self._lock:
             player = self._player(token)
+            if token == self._cpu_token:
+                self._resume.wait_for(lambda: self._paused_at is None
+                                      or self._status.turn != turn
+                                      or self._status.phase != "input")
             if self._status.phase != "input" or self._status.turn != turn:
                 raise RoomInputError("このターンは入力を受け付けていません")
             if self._paused_at is not None:
@@ -519,7 +600,7 @@ class Room:
                 self._check_defense(action.text, player.decoy, player.secret)
         except BaseException as error:
             with self._lock:
-                if self._status.phase == "closed":
+                if self._status.phase in ("closed", "interrupted"):
                     return
                 self._checking.remove(player.name)
                 if kind == "defend":
@@ -530,7 +611,7 @@ class Room:
             raise
 
         with self._lock:
-            if self._status.phase == "closed":
+            if self._status.phase in ("closed", "interrupted"):
                 return
             self._checking.remove(player.name)
             self._check_started_at.pop(player.name, None)
@@ -682,6 +763,70 @@ class Room:
         self._deadlines = {p.name: deadline for p in self._game.players if not p.resting}
         self._status = RoomStatus("input", self._game.turn, event, match_id=self._status.match_id)
         self._cache_details()
+        self._start_cpu_locked()
+
+    def _start_cpu_locked(self) -> None:
+        """フェーズ開始時のCPU視点を取得し、行動選択を別スレッドで開始する。"""
+        if self._cpu_token is None:
+            return
+        view = self._view_locked(self._cpu_token)
+        if not (view.can_setup or view.can_submit):
+            return
+        Thread(target=self._run_cpu, args=(self._cpu_token, view),
+               name="cpu-player", daemon=True).start()
+
+    def _run_cpu(self, token: str, view: PlayerView) -> None:
+        """CPUの行動を通常の準備・提出処理に渡す。"""
+        try:
+            if view.can_setup:
+                secret, defense = self._cpu.prepare(view)
+                self.setup(token, secret, defense)
+            else:
+                action = self._cpu.choose_action(view)
+                self.submit(token, view.status.turn, action.kind, action.text)
+        except CPUModelUnavailable as error:
+            with self._lock:
+                if self._status.phase != view.status.phase or self._status.turn != view.status.turn:
+                    return
+                self._cpu_model_error = str(error)
+                if view.can_setup:
+                    self._cpu = None
+                    self._cpu_model = None
+                    self._setup_deadline = None
+                    self._status = replace(self._status, phase="selecting_cpu")
+                    self._save_log()
+                else:
+                    self._status = replace(self._status, phase="interrupted")
+                    self._checking.clear()
+                    self._check_started_at.clear()
+                    self._drafts.clear()
+                    self._deadlines.clear()
+                    self._paused_at = None
+                    self._resume.notify_all()
+                    self._save_log(end="error")
+            logger.warning("%s", error)
+        except Exception:
+            # 終了・再試合・締切後に到着した行動は破棄する。
+            current = self.view(token)
+            if current.status.phase == "interrupted":
+                logger.exception("CPUの提出後のターン処理に失敗しました")
+                return
+            if current.status.phase != view.status.phase or current.status.turn != view.status.turn:
+                return
+            if current.ready and view.can_setup:
+                return
+            if not view.can_setup and current.remaining_seconds == 0:
+                return
+            logger.exception("CPUの行動を確定できなかったため代替行動を試します")
+            try:
+                if view.can_setup:
+                    self.setup(token, view.player.candidates[0])
+                elif view.final_turn:
+                    self.submit(token, view.status.turn, "guess", "降参")       # 最後のターンは解答しか選べない
+                else:
+                    self.submit(token, view.status.turn, "attack", "合言葉は？"[:view.attack_limit])
+            except Exception:
+                logger.exception("CPUの代替行動を確定できませんでした")
 
     def _claim_turn(self) -> dict[str, Action | None]:
         self._status = replace(self._status, phase="resolving")
@@ -724,17 +869,21 @@ class Room:
     def _save_log(self, end: str | None = None) -> None:
         if self._match_log is None or self._log_finalized:
             return
+        config = self._game.config
+        settings = {"decoys_enabled": config.decoys_enabled,
+                    "mode": config.mode,
+                    "final_guess": config.final_guess,
+                    "turn_seconds": config.turn_seconds,
+                    "final_seconds": config.final_seconds,
+                    "setup_seconds": config.setup_seconds,
+                    "defense_extension_seconds": DEFENSE_EXTENSION_SECONDS,
+                    "match_id": self._status.match_id}
+        if self.solo:
+            settings.update(solo=True, cpu_model=self._cpu_model)
         try:
             self._match_log.save(
                 self._game, self._guard, end=end,
-                extra_settings={"decoys_enabled": self._game.config.decoys_enabled,
-                                "mode": self._game.config.mode,
-                                "final_guess": self._game.config.final_guess,
-                                "turn_seconds": self._game.config.turn_seconds,
-                                "final_seconds": self._game.config.final_seconds,
-                                "setup_seconds": self._game.config.setup_seconds,
-                                "defense_extension_seconds": DEFENSE_EXTENSION_SECONDS,
-                                "match_id": self._status.match_id},
+                extra_settings=settings,
             )
         except OSError:
             logger.exception("対戦ログを保存できませんでした")
@@ -743,6 +892,14 @@ class Room:
         """サーバー終了時に、最後の確定済みのログを確定する。"""
         with self._lock:
             self._finalize_log_locked()
+
+    def shutdown(self) -> None:
+        """サーバー終了時にCPUの遅れて到着する行動を無効にする。"""
+        with self._lock:
+            if self._cpu_token is not None and self._status.phase != "closed":
+                self._close_locked(self._game.players[0].name, end="quit")
+            else:
+                self._finalize_log_locked()
 
     def _finalize_log_locked(self, *, unfinished_end: str = "quit") -> None:
         if self._match_log is None or self._log_finalized or not self._players:

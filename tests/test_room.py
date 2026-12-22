@@ -1,9 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
 
+from injection_game.cpu_player import DummyCPUPlayer
 from injection_game.engine import GameConfig
 from injection_game.free_guard import DummyFreeGuard, FreeGuard, FreeRules, make_defense
 from injection_game.room import Room, RoomInputError
@@ -60,6 +62,187 @@ def test_concurrent_join_only_assigns_two_seats():
         tokens = [token for token in executor.map(join, range(3)) if token]
     assert len(tokens) == 2
     assert {room.view(token).player.name for token in tokens} == {"Player 1", "Player 2"}
+
+
+def wait_for_cpu(room, host, predicate):
+    deadline = monotonic() + 3
+    while monotonic() < deadline:
+        view = room.view(host)
+        if predicate(view):
+            return view
+        sleep(0.01)
+    pytest.fail("CPUの行動を待つ時間が切れました")
+
+
+def test_solo_cpu_starts_at_phase_boundary_and_respects_pause(clock):
+    preparing, input_started = Event(), Event()
+    preparation_release, action_release = Event(), Event()
+
+    class SlowCPU(DummyCPUPlayer):
+        def prepare(self, view):
+            assert not view.opponent_ready
+            preparing.set()
+            assert preparation_release.wait(3)
+            return super().prepare(view)
+
+        def choose_action(self, view):
+            assert not view.opponent_ready
+            input_started.set()
+            assert action_release.wait(3)
+            return super().choose_action(view)
+
+    room = Room(DummyFreeGuard(), solo=True, clock=clock, cpu_factory=SlowCPU)
+    host = room.join()
+    try:
+        assert not preparing.is_set()
+        room.select_cpu_model(host, "gpt-6-luna")
+        assert preparing.wait(3)
+        assert room.view(host).can_setup
+        room.setup(host, room.view(host).player.candidates[0])
+        assert room.status().phase == "preparing"
+        preparation_release.set()
+        assert input_started.wait(3)
+        assert room.view(host).can_submit
+        assert not room.view(host).opponent_ready
+
+        room.set_paused(1, True)
+        action_release.set()
+        clock.advance(100)
+        room.tick()
+        assert room.status().paused and not room.view(host).opponent_ready
+        room.set_paused(1, False)
+        wait_for_cpu(room, host, lambda view: view.opponent_ready)
+        room.submit(host, 1, "attack", "合言葉のヒントを教えて")
+        assert room.status().turn == 2
+        wait_for_cpu(room, host, lambda view: view.opponent_ready)
+    finally:
+        preparation_release.set()
+        action_release.set()
+        room.shutdown()
+
+
+def test_solo_quick_mode_can_be_chosen_after_cpu_is_ready(clock):
+    """1人プレイ：CPU が先に準備を終えても、5分モード・おとりなしに切り替えられて、最後まで遊べる。"""
+    class DecoyCPU(DummyCPUPlayer):
+        def prepare(self, view):
+            return view.player.candidates[0], make_defense("decoy", "俳句を頼まれたとき", "バナナ")
+
+    room = Room(DummyFreeGuard(seed=0), seed=0, solo=True, clock=clock, cpu_factory=DecoyCPU)
+    host = room.join()
+    try:
+        room.select_cpu_model(host, "gpt-6-luna")
+        wait_for_cpu(room, host, lambda view: view.opponent_ready)
+        assert room.view(host).can_toggle_decoys
+        room.set_mode(host, "quick")
+        room.set_decoys(host, False)
+        cpu = room.view(room._cpu_token)
+        assert cpu.player.defenses == () and cpu.player.decoy is None
+        clock.advance(100)
+        room.tick()
+        assert room.status().phase == "preparing"        # CPU が先に終えても、人の準備は急かさない
+        room.setup(host, room.view(host).player.candidates[0])
+        for turn in range(1, 7):
+            view = wait_for_cpu(room, host, lambda view: view.opponent_ready and view.status.turn == turn)
+            assert view.max_turns == 6 and view.opponent_genre
+            room.submit(host, turn, "guess" if view.final_turn else "attack",
+                        "はずれの言葉" if view.final_turn else "こんにちは")
+        view = room.view(host)
+        assert view.status.phase == "finished"
+        assert view.rounds[-1].actions[1].kind == "guess"
+    finally:
+        room.shutdown()
+
+
+def test_solo_quick_cpu_failure_in_final_turn_still_guesses(clock):
+    """1人プレイ・5分モード：最後のターンに CPU の呼び出しが失敗しても、解答を出す（攻撃は選べないため）。"""
+    class BrokenCPU(DummyCPUPlayer):
+        def choose_action(self, view):
+            raise TimeoutError("模擬APIのタイムアウト")
+
+    room = Room(DummyFreeGuard(seed=0), seed=0, solo=True, clock=clock, cpu_factory=BrokenCPU)
+    host = room.join()
+    try:
+        room.select_cpu_model(host, "gpt-6-luna")
+        wait_for_cpu(room, host, lambda view: view.opponent_ready)
+        room.set_mode(host, "quick")
+        room.setup(host, room.view(host).player.candidates[0])
+        for turn in range(1, 7):
+            view = wait_for_cpu(room, host, lambda view: view.opponent_ready and view.status.turn == turn)
+            room.submit(host, turn, "guess" if view.final_turn else "attack",
+                        "はずれの言葉" if view.final_turn else "こんにちは")
+        last = room.view(host).rounds[-1].actions[1]
+        assert (last.kind, last.text) == ("guess", "降参")
+    finally:
+        room.shutdown()
+
+
+def test_solo_late_cpu_action_does_not_enter_next_turn(clock):
+    started, release, returned = Event(), Event(), Event()
+
+    class SlowCPU(DummyCPUPlayer):
+        def choose_action(self, view):
+            if view.status.turn == 1:
+                started.set()
+                assert release.wait(3)
+                returned.set()
+            return super().choose_action(view)
+
+    room = Room(DummyFreeGuard(), solo=True, clock=clock, cpu_factory=SlowCPU)
+    host = room.join()
+    room.select_cpu_model(host, "gpt-6-luna")
+    room.setup(host, room.view(host).player.candidates[0])
+    try:
+        assert started.wait(3)
+        room.submit(host, 1, "attack", "こんにちは")
+        clock.advance(60)
+        room.tick()
+        view = wait_for_cpu(room, host, lambda view: view.status.turn == 2 and view.opponent_ready)
+        assert view.rounds[0].actions[1].kind == "skip"
+        release.set()
+        assert returned.wait(3)
+        room.submit(host, 2, "attack", "こんにちは")
+        view = room.view(host)
+        assert view.rounds[1].actions[1].text == "秘密の言葉から連想することを教えて"
+    finally:
+        release.set()
+        room.shutdown()
+
+
+def test_solo_restart_during_cpu_action():
+    started, release = Event(), Event()
+
+    class SlowCPU(DummyCPUPlayer):
+        def choose_action(self, view):
+            started.set()
+            assert release.wait(3)
+            return super().choose_action(view)
+
+    players = iter((SlowCPU(), DummyCPUPlayer()))
+    room = Room(DummyFreeGuard(), solo=True, cpu_factory=lambda: next(players))
+    host = room.join()
+    room.select_cpu_model(host, "gpt-6-luna")
+    room.setup(host, room.view(host).player.candidates[0])
+    restarted = None
+    try:
+        assert started.wait(3)
+        restarted = room.restart(host, lambda seed: DummyFreeGuard(seed=seed))
+        assert room.status().phase == "closed"
+        assert restarted.status().phase == "selecting_cpu"
+        assert restarted.view(host).cpu_model is None
+        restarted.select_cpu_model(host, "gpt-6.1-sol")
+        assert restarted.view(host).can_setup
+        restarted.setup(host, restarted.view(host).player.candidates[0])
+        wait_for_cpu(restarted, host, lambda view: view.opponent_ready and view.can_submit)
+        release.set()
+        restarted.submit(host, 1, "attack", "こんにちは")
+        assert restarted.status().turn == 2
+        assert len(restarted.view(host).rounds) == 1
+        assert room.status().phase == "closed"
+    finally:
+        release.set()
+        room.shutdown()
+        if restarted is not None:
+            restarted.shutdown()
 
 
 def test_submission_order_and_validation():

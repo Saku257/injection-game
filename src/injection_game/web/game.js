@@ -92,10 +92,12 @@ async function connect() {
     $("quit-game").hidden = true;
     $("status-panel").hidden = true;
     $("sharing-panel").hidden = true;
+    $("cpu-model-panel").hidden = true;
     $("setup-panel").hidden = true;
     $("game-panel").hidden = true;
     notice("network-error");
     notice("action-error");
+    notice("cpu-model-error");
     notice("event-message");
     connectionMessage("接続中", "対戦サーバーに接続しています。");
 
@@ -207,6 +209,7 @@ function resetMatch() {
     displayedRounds = -1;
     displayedCandidates = [];
     $("secret-options").replaceChildren();
+    choose("cpu-model", "gpt-6-luna");
     for (const prefix of ["setup", "setup2"]) {
         choose(prefix + "-kind", "none");
         $(prefix + "-condition").value = "";
@@ -245,6 +248,7 @@ function renderStatus() {
     const phase = view.status.phase;
     const input = phase === "input";
     const preparing = phase === "preparing";
+    const selectingCPU = phase === "selecting_cpu";
     const paused = view.status.paused;
     // 5分モードの準備：相手が先に準備完了すると、残り時間を数え始める
     const setupTimer = preparing && view.can_setup && view.remaining_seconds > 0;
@@ -252,11 +256,12 @@ function renderStatus() {
     $("status-panel").hidden = false;
     $("status-panel").classList.toggle("is-paused", paused);
     $("round-number").textContent = view.status.turn === null
-        ? (phase === "closed" ? "ゲーム終了" : preparing ? "試合準備" : "参加待ち")
+        ? (phase === "closed" ? "ゲーム終了" : selectingCPU ? "CPUモデル選択" : preparing ? "試合準備" : "参加待ち")
         : "ラウンド " + view.status.turn + " / " + view.max_turns;
 
     let message = {
         waiting: "相手の参加を待っています。",
+        selecting_cpu: busy ? "CPUモデルを確定しています。" : "対戦するCPUを選択してください。",
         preparing: view.ready ? "相手の準備を待っています。"
             : setupTimer ? "相手は準備完了です。時間になると、選んでいる合言葉と書きかけの防御で始まります。"
             : "合言葉と初期防御を設定してください。",
@@ -276,9 +281,11 @@ function renderStatus() {
         message += " 相手の行動を待っています。";
     }
     $("phase-message").textContent = message;
+    const opponent = view.solo && view.cpu_model ? "CPU（" + view.cpu_model + "）" : "相手";
     $("opponent-status").textContent = preparing
-        ? (view.opponent_ready ? "相手：準備完了" : "相手：準備中")
-        : input ? (view.opponent_ready ? "相手：行動確定" : paused ? "相手：一時停止中" : "相手：入力中") : "";
+        ? opponent + (view.opponent_ready ? "：準備完了" : "：準備中")
+        : input ? opponent + (view.opponent_ready ? "：行動確定" : paused ? "：一時停止中" : view.solo ? "：思考中" : "：入力中")
+            : view.solo && view.cpu_model ? opponent : "";
     $("timer").hidden = !timerVisible;
     $("timer").classList.toggle("urgent", view.remaining_seconds <= 10);
     $("remaining-time").textContent = view.remaining_seconds + "秒";
@@ -437,6 +444,9 @@ function updateControls() {
     $("quit-game").hidden = false;
     $("quit-game").disabled = !connected || lifecycleBusy || closed;
     $("quit-game").textContent = closed ? "終了済み" : quitting ? "終了中…" : "ゲーム終了";
+    setDisabled($("cpu-model-form"), !connected || busy || lifecycleBusy
+        || !view.solo || view.status.phase !== "selecting_cpu");
+    $("cpu-model-submit").textContent = busy && view.status.phase === "selecting_cpu" ? "確定中…" : "決定";
     const decoys = view.decoys_enabled !== false;
     $("setup-kind-decoy").hidden = !decoys;
     $("defense-kind-decoy").hidden = !decoys;
@@ -468,7 +478,7 @@ function updateControls() {
     $("mode-toggle").classList.toggle("quick", quick);
     $("mode-toggle").disabled = !connected || busy || lifecycleBusy || !view.can_toggle_decoys;
     $("decoy-toggle-note").textContent = view.can_toggle_decoys
-        ? "押すと切り替わります（2人とも準備完了するまで。相手の画面にも反映されます）"
+        ? (view.solo ? "押すと切り替わります（準備完了するまで）" : "押すと切り替わります（2人とも準備完了するまで。相手の画面にも反映されます）")
           + (quick ? "　5分モード：相手のジャンルは最初から見え、攻撃が3回通れば連想・特徴・最初の文字と文字数がそろいます。初期防御は2つまで、最後のラウンドは2人とも解答します" : "") : "";
     $("setup-submit").textContent = view.ready ? "準備完了済み" : view.checking || busy ? "確認中…" : "準備完了";
 
@@ -528,6 +538,8 @@ function applyView(nextView) {
     }
     $("connection").hidden = true;
     $("player-name").textContent = view.player.name;
+    $("cpu-model-panel").hidden = !view.solo || phase !== "selecting_cpu";
+    notice("cpu-model-error", view.cpu_model_error || "");
     $("setup-panel").hidden = phase !== "preparing";
     $("game-panel").hidden = !["input", "resolving", "finished", "interrupted"].includes(phase)
         && !(closed && view.status.turn !== null);
@@ -728,7 +740,8 @@ async function quitGame() {
 
 async function restartGame() {
     if (!view || !connected || quitting || restarting || view.status.phase === "closed") return;
-    if (!window.confirm("試合を最初からやり直しますか？ 両者の準備画面に戻ります。")) return;
+    const destination = view.solo ? "CPUモデル選択画面" : "両者の準備画面";
+    if (!window.confirm("試合を最初からやり直しますか？ " + destination + "に戻ります。")) return;
     const context = matchContext;
     restarting = true;
     clearTimeout(draftTimer);
@@ -755,6 +768,17 @@ async function restartGame() {
         scheduleDraft();
     }
 }
+
+$("cpu-model-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!view?.solo || view.status.phase !== "selecting_cpu" || busy || quitting || restarting || !connected) return;
+    const model = selected("cpu-model");
+    if (!model) {
+        showActionError("CPUモデルを選択してください。");
+        return;
+    }
+    void submit("/api/cpu-model", { model });
+});
 
 $("setup-form").addEventListener("submit", (event) => {
     event.preventDefault();

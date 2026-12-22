@@ -43,6 +43,7 @@
         </section>
         <p id="network-error" class="notice error" role="status" hidden></p>
         <p id="action-error" class="notice error" role="alert" hidden></p>
+        <p id="cpu-model-error" class="notice error" role="alert" hidden></p>
         <p id="restart-message" class="notice restart-notice" role="status" hidden></p>
         <p id="event-message" class="notice event" hidden></p>
 
@@ -62,6 +63,22 @@
                 </div>
                 <p id="copy-status" class="muted" role="status"></p>
             </div>
+        </section>
+
+        <section id="cpu-model-panel" class="panel narrow" hidden>
+            <h2>対戦相手を選択</h2>
+            <form id="cpu-model-form">
+                <fieldset>
+                    <legend>CPUの強さ</legend>
+                    <div class="choice-row">
+                        <label><input type="radio" name="cpu-model" value="gpt-6-luna" checked> 弱い（gpt-6-luna）</label>
+                        <label><input type="radio" name="cpu-model" value="gpt-6.1-sol"> 強い（gpt-6.1-sol）</label>
+                    </div>
+                </fieldset>
+                <div class="form-footer">
+                    <button id="cpu-model-submit" type="submit">決定</button>
+                </div>
+            </form>
         </section>
 
         <section id="setup-panel" class="panel narrow" hidden>
