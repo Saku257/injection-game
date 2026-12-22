@@ -224,7 +224,7 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
         finally:
             await asyncio.to_thread(session.stop)
 
-    app = FastAPI(title="インジェクションゲーム", lifespan=lifespan)
+    app = FastAPI(title="PROMPT DUEL", lifespan=lifespan)
     app.state.quit_requested_at = None
     app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
     bearer = HTTPBearer(auto_error=False)
@@ -381,7 +381,7 @@ class GameServer(uvicorn.Server):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="インジェクションゲームの対戦サーバー")
+    parser = argparse.ArgumentParser(description="PROMPT DUEL（プロンプトインジェクション対戦ゲーム）の対戦サーバー")
     parser.add_argument("--backend", choices=["dummy-free", "luna"], default="dummy-free")
     parser.add_argument("--solo", action="store_true", help="1人対戦モードで起動する")
     parser.add_argument("--env-file", default=".env")

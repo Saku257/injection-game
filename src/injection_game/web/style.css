@@ -24,6 +24,8 @@ body { margin: 0; }
     min-height: 64px;
 }
 h1 { font-size: 1.15rem; margin: 0; letter-spacing: .03em; }
+h1 .subtitle { font-size: .8em; font-weight: 400; letter-spacing: .03em; }
+@media (max-width: 900px) { h1 .subtitle { display: none; } }   /* 狭い画面では「PROMPT DUEL」だけにする */
 .player-name { font-size: .88rem; font-weight: 600; white-space: nowrap; }
 .header-actions { display: flex; align-items: center; gap: 12px; }
 main { width: min(1120px, 100% - 48px); margin: 16px auto 24px; }

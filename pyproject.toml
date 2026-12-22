@@ -1,7 +1,7 @@
 [project]
 name = "injection-game"
 version = "0.1.0"
-description = "2人対戦のプロンプトインジェクションゲーム（大規模言語モデル演習 自由課題）"
+description = "PROMPT DUEL：2人対戦のプロンプトインジェクションゲーム（大規模言語モデル演習 自由課題）"
 requires-python = ">=3.10"
 
 [build-system]
