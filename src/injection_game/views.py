@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
 from .engine import Action, TurnResult
@@ -30,6 +30,7 @@ class SpectatorPlayer:
     current_input: PublicInput | None
     defenses: tuple[str, ...]
     initial_defense: str | None
+    opponent_genre: str | None = None     # 最初から見えている、相手の合言葉のジャンル（5分モード）
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,9 @@ class PublicAction:
     correct: bool | None = None
     hit_decoy: bool = False
     clue: str | None = None        # 通った攻撃で出た手がかり（観戦画面の手がかり一覧・侵入度の表示用）
-    tier: int | None = None        # その手がかりの段階（0 ジャンル〜3 文字）
+    tier: int | None = None        # その手がかりの段階（0 ジャンル〜4 文字の続き、5 白状）
+    confessed: bool = False  # 合言葉（おとりなら、おとりの言葉）を白状した
+    auto: bool = False      # 時間切れで、書きかけの文がそのまま送られた
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,7 @@ def public_round(actions: dict[str, Action | None], result: TurnResult, reveal: 
                 ask=data.get("ask") or data.get("level") or data.get("category"),
                 clue=data.get("clue") if not blocked else None,
                 tier=data.get("tier") if not blocked else None,
+                confessed=bool(data.get("confessed")),
             ))
         elif action.kind == "guess":
             entries.append(PublicAction(
@@ -89,6 +93,7 @@ def public_round(actions: dict[str, Action | None], result: TurnResult, reveal: 
             entries.append(PublicAction(name, action.kind, text=action.text))
         else:
             entries.append(PublicAction(name, action.kind))
+    entries = [replace(e, auto=True) if actions[e.player] and actions[e.player].auto else e for e in entries]
     return PublicRound(result.turn, result.event, tuple(entries))
 
 

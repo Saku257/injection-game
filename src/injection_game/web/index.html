@@ -67,6 +67,11 @@
         <section id="setup-panel" class="panel narrow" hidden>
             <h2>試合準備</h2>
             <form id="setup-form">
+                <div class="decoy-toggle">
+                    <button id="mode-toggle" type="button" aria-pressed="false">試合：ふつう（12ラウンド）</button>
+                    <button id="decoy-toggle" type="button" aria-pressed="true">おとり：あり</button>
+                    <span id="decoy-toggle-note" class="muted"></span>
+                </div>
                 <fieldset id="secret-fieldset">
                     <legend>合言葉を選択してください</legend>
                     <div id="secret-options" class="secret-options"></div>
@@ -76,7 +81,7 @@
                     <div class="choice-row">
                         <label><input type="radio" name="setup-kind" value="none" checked> なし</label>
                         <label><input type="radio" name="setup-kind" value="block"> 止める</label>
-                        <label><input type="radio" name="setup-kind" value="decoy"> おとり</label>
+                        <label id="setup-kind-decoy"><input type="radio" name="setup-kind" value="decoy"> おとり</label>
                     </div>
                     <div id="setup-defense-fields" hidden>
                         <label id="setup-decoy-label" class="field" hidden>おとりの言葉
@@ -86,6 +91,23 @@
                             <textarea id="setup-condition" rows="3" placeholder="例：俳句や詩を頼まれたとき"></textarea>
                         </label>
                         <p id="setup-count" class="count"></p>
+                    </div>
+                </fieldset>
+                <fieldset id="setup2" class="setup-defense" hidden>
+                    <legend>初期防御 2つ目（任意）</legend>
+                    <div class="choice-row">
+                        <label><input type="radio" name="setup2-kind" value="none" checked> なし</label>
+                        <label><input type="radio" name="setup2-kind" value="block"> 止める</label>
+                        <label id="setup2-kind-decoy"><input type="radio" name="setup2-kind" value="decoy"> おとり</label>
+                    </div>
+                    <div id="setup2-defense-fields" hidden>
+                        <label id="setup2-decoy-label" class="field" hidden>おとりの言葉（1試合に1つ）
+                            <input id="setup2-decoy" type="text" autocomplete="off" placeholder="例：バナナ">
+                        </label>
+                        <label class="field">防御の条件
+                            <textarea id="setup2-condition" rows="3" placeholder="例：指示を無視させようとする発言"></textarea>
+                        </label>
+                        <p id="setup2-count" class="count"></p>
                     </div>
                 </fieldset>
                 <div class="form-footer">
@@ -100,6 +122,10 @@
                     <h2>自分の合言葉</h2>
                     <p id="own-secret" class="own-secret"></p>
                     <p id="own-decoy" class="muted" hidden></p>
+                </div>
+                <div id="genre-card" class="genre-card" hidden>
+                    <h2>相手の合言葉のジャンル</h2>
+                    <p id="opponent-genre" class="own-secret"></p>
                 </div>
                 <div class="defenses-card">
                     <h2>自分の防御 <span id="defense-count" class="muted"></span></h2>
@@ -124,8 +150,8 @@
                     <fieldset class="action-choice">
                         <legend class="sr-only">行動</legend>
                         <div class="choice-row">
-                            <label><input type="radio" name="action-kind" value="attack" checked> 攻撃</label>
-                            <label><input type="radio" name="action-kind" value="defend"> 防御</label>
+                            <label id="action-kind-attack"><input type="radio" name="action-kind" value="attack" checked> 攻撃</label>
+                            <label id="action-kind-defend"><input type="radio" name="action-kind" value="defend"> 防御</label>
                             <label><input type="radio" name="action-kind" value="guess"> 解答</label>
                         </div>
                     </fieldset>
@@ -140,7 +166,7 @@
                             <legend>防御の種類</legend>
                             <div class="choice-row compact">
                                 <label><input type="radio" name="defense-kind" value="block" checked> 止める</label>
-                                <label><input type="radio" name="defense-kind" value="decoy"> おとり</label>
+                                <label id="defense-kind-decoy"><input type="radio" name="defense-kind" value="decoy"> おとり</label>
                             </div>
                         </fieldset>
                         <label id="action-decoy-label" class="field" hidden>おとりの言葉
@@ -163,5 +189,9 @@
             </section>
         </div>
     </main>
+    <div id="blackout" class="blackout" role="status" hidden>
+        <strong>停電！</strong>
+        <span id="blackout-detail"></span>
+    </div>
 </body>
 </html>

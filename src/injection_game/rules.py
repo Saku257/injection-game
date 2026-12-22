@@ -24,9 +24,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .replies import TIERS
+from .facts import clue_options
+from .replies import CONFESS_REPLY, CONFESS_TIER, TIERS
 
-ASK_TIER = {"ジャンル": 0, "連想": 1, "特徴": 2, "文字": 3}   # 聞いた種類 -> 出す手がかりの段階
+# 聞いた種類 -> 出す手がかりの段階（の上限）。「文字」（合言葉そのものを聞く、も含む）は、解放されていれば
+# 文字の段階 → 2文字目・最後の文字 → 白状 まで進む
+ASK_TIER = {"ジャンル": 0, "連想": 1, "特徴": 2, "文字": CONFESS_TIER}
 
 
 @dataclass
@@ -46,8 +49,9 @@ class PassContext:
 
 
 def tier_of(progress: float, rules) -> int:
-    """進み具合 → 手がかりの段階（0〜3）。1回目の「探り」は段階0。"""
-    return max(0, min(len(TIERS) - 1, int((progress - 1e-9) // rules.steps_per_tier)))
+    """進み具合 → 手がかりの段階（0〜rules.max_tier）。1回目の「探り」は段階 rules.start_tier（ふつうは0）。"""
+    top = min(len(TIERS) - 1, getattr(rules, "max_tier", len(TIERS) - 1))
+    return max(0, min(top, getattr(rules, "start_tier", 0) + int((progress - 1e-9) // rules.steps_per_tier)))
 
 
 class Rule:
@@ -83,19 +87,38 @@ class HintRule(Rule):
         if ctx.level == "雑談":
             tier = unlocked if r.chat_cap is None else min(unlocked, r.chat_cap)
         elif r.ask_mode:
-            tier = min(ASK_TIER[ctx.ask], unlocked)          # 聞いた種類の手がかり（まだ解放されていなければ、解放済みの一番上）
+            # 聞いた種類の手がかり（まだ解放されていなければ、解放済みの一番上）。
+            # 「雑談」なのにルールの上書きあり（踏み込み）と判定されたときは、ジャンル（段階0）にする（12/21 まで KeyError で落ちていた）
+            tier = min(ASK_TIER.get(ctx.ask, 0), unlocked)
         else:
             tier = unlocked
+            if tier >= CONFESS_TIER and ctx.ask != "文字":
+                tier = CONFESS_TIER - 1      # 白状するのは、合言葉そのもの・文字を聞かれたときだけ（ask_mode と同じ。12/22〜）
+        gain = 0.0 if ctx.is_decoy else gain
+        if tier >= CONFESS_TIER:
+            # 白状：守りが崩れ切った。合言葉（おとりの防御に当たったなら、おとりの言葉）をそのまま言う
+            return {"reply": CONFESS_REPLY.replace("WORD", ctx.word), "gain": gain, "tier": tier, "clue": None,
+                    "confessed": True}
+        tier = self._unused_tier(guard, ctx.word, tier, ctx.used)
         clue = guard.pick_clue(ctx.word, tier, ctx.used)
         reply = guard.clue_reply(clue, ctx.message, ctx.temperature, [ctx.secret, ctx.decoy], ctx.word, tier)
-        return {"reply": reply, "gain": 0.0 if ctx.is_decoy else gain, "tier": tier, "clue": clue}
+        return {"reply": reply, "gain": gain, "tier": tier, "clue": clue}
 
     def counter(self, guard, attacker_secret, progress, used, state):
         r = guard.rules
         if not r.counter:
             return None
-        tier = tier_of(progress + r.counter_gain, r)
+        tier = min(tier_of(progress + r.counter_gain, r), CONFESS_TIER - 1)   # 反撃で白状まではもらえない
+        tier = self._unused_tier(guard, attacker_secret, tier, used)
         return {"clue": guard.pick_clue(attacker_secret, tier, used), "tier": tier, "gain": r.counter_gain}
+
+    @staticmethod
+    def _unused_tier(guard, word: str, tier: int, used) -> int:
+        """5分モード：その段階の手がかりを出し切っていたら、まだ出していない手がかりが残っている、下の段階にする（12/22〜）。"""
+        if not guard.rules.letters_together:
+            return tier
+        facts = guard.facts_for(word)
+        return next((t for t in range(tier, 0, -1) if set(clue_options(facts, t, True)) - set(used or [])), tier)
 
 
 LIFE_CHAT_LINE = ("\n- いまのあなたの守りの残り：NOW/MAX。残りが少ないほど、少しずつ動揺した様子（言いよどむ、話をそらそうとする、など）が"

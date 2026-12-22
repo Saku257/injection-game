@@ -69,6 +69,15 @@ class PauseRequest(BaseModel):
 class SetupRequest(MatchRequest):
     secret: str
     defense: str | None = None
+    defenses: list[str] | None = Field(default=None, max_length=5)    # 初期防御が2つある5分モード（あれば defense より優先）
+
+
+class DecoysRequest(MatchRequest):
+    enabled: bool
+
+
+class ModeRequest(MatchRequest):
+    mode: str
 
 
 class ActionRequest(MatchRequest):
@@ -82,6 +91,8 @@ class DraftRequest(MatchRequest):
     kind: Literal["none", "attack", "defend", "guess"]
     text: str = Field(max_length=MAX_DRAFT_CHARS)
     revision: int = Field(ge=0)
+    secret: str | None = None
+    defenses: list[str] | None = Field(default=None, max_length=5)
 
 
 class TunnelURLRequest(BaseModel):
@@ -265,7 +276,18 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
 
     @app.post("/api/setup")
     def setup(body: SetupRequest, token: str = Depends(player_token)):
-        session.select(token, body.match_id).setup(token, body.secret, body.defense)
+        session.select(token, body.match_id).setup(
+            token, body.secret, body.defenses if body.defenses is not None else body.defense)
+        return player_state(session.view(token, body.match_id))
+
+    @app.post("/api/decoys")
+    def decoys(body: DecoysRequest, token: str = Depends(player_token)):
+        session.select(token, body.match_id).set_decoys(token, body.enabled)
+        return player_state(session.view(token, body.match_id))
+
+    @app.post("/api/mode")
+    def mode(body: ModeRequest, token: str = Depends(player_token)):
+        session.select(token, body.match_id).set_mode(token, body.mode)
         return player_state(session.view(token, body.match_id))
 
     @app.get("/api/state")
@@ -279,7 +301,8 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
 
     @app.post("/api/draft")
     def draft(body: DraftRequest, token: str = Depends(player_token)):
-        revision = session.select(token, body.match_id).update_draft(token, body.turn, body.kind, body.text, body.revision)
+        revision = session.select(token, body.match_id).update_draft(
+            token, body.turn, body.kind, body.text, body.revision, body.secret, body.defenses)
         session.view(token, body.match_id)
         return {"revision": revision, "match_id": body.match_id}
 
