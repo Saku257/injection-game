@@ -2,8 +2,10 @@ import asyncio
 
 import pytest
 import uvicorn
+from fastapi.testclient import TestClient
 
 from injection_game import app, launch
+from injection_game.process_control import QUIT_FILE_ENV
 
 
 def test_direct_urls(monkeypatch):
@@ -34,3 +36,25 @@ def test_browser_opens_after_server_start(monkeypatch, started, browser_url, exp
     server = app.GameServer(uvicorn.Config(app.create_app()), browser_url)
     asyncio.run(server.startup())
     assert events == ["startup", *expected]
+
+
+def test_solo_launch(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv(QUIT_FILE_ENV, str(tmp_path / "quit"))
+    monkeypatch.delenv(launch.TUNNEL_TOKEN_ENV, raising=False)
+
+    def run(server):
+        assert server.browser_url == "http://127.0.0.1:8000/"
+        with TestClient(server.config.app) as client:
+            token = client.post("/api/join").json()["token"]
+            view = client.get("/api/state", headers={"Authorization": f"Bearer {token}"}).json()
+            assert view["status"]["phase"] == "selecting_cpu"
+            assert view["solo"] and view["cpu_model"] is None
+            assert "sharing" not in view
+        server.started = True
+
+    monkeypatch.setattr(app.GameServer, "run", run)
+    assert app.main(["--solo", "--backend", "dummy-free", "--no-log"]) == 0
+    output = capsys.readouterr().out
+    assert "ホスト用URL: http://127.0.0.1:8000/" in output
+    assert "対戦者用URL" not in output
+    assert "観戦者用URL" not in output

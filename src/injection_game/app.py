@@ -24,6 +24,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .cpu_player import CPUModel
 from .free_guard import DummyFreeGuard, FreeGuard
 from .guard import load_dotenv
 from .launch import PUBLIC_URL, TUNNEL_TOKEN_ENV, local_url, open_browser, share_url
@@ -56,6 +57,11 @@ class MatchRequest(BaseModel):
 
 class RestartRequest(BaseModel):
     match_id: int = Field(gt=0)
+
+
+class CPUModelRequest(BaseModel):
+    match_id: int = Field(gt=0)
+    model: CPUModel
 
 
 class PauseRequest(BaseModel):
@@ -125,7 +131,7 @@ class MatchSession:
                 self._tick_stop.set()
             worker = self._worker
             self._worker = None
-        room.finalize_log()
+        room.shutdown()
         if worker is not None:
             worker.join()
 
@@ -156,6 +162,12 @@ class MatchSession:
     def join(self) -> str:
         with self._lock:
             return self._room.join()
+
+    def select_cpu_model(self, token: str, match_id: int, model: CPUModel) -> PlayerView:
+        with self._lock:
+            self._view(token, match_id)
+            self._room.select_cpu_model(token, model)
+            return self._room.view(token)
 
     def set_paused(self, match_id: int, turn: int, paused: bool):
         with self._lock:
@@ -220,7 +232,7 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
     def player_state(view: PlayerView) -> dict:
         payload = player_payload(view)
         url = shared_url
-        if view.is_host and (url is not None or tunnel_token is not None):
+        if not view.solo and view.is_host and (url is not None or tunnel_token is not None):
             payload["sharing"] = {
                 "client_url": f"{url}/" if url else None,
                 "spectator_url": f"{url}/spectate" if url else None,
@@ -265,6 +277,10 @@ def create_app(room: Room | None = None, *, shared_url: str | None = None,
     def setup(body: SetupRequest, token: str = Depends(player_token)):
         session.select(token, body.match_id).setup(token, body.secret, body.defense)
         return player_state(session.view(token, body.match_id))
+
+    @app.post("/api/cpu-model")
+    def select_cpu_model(body: CPUModelRequest, token: str = Depends(player_token)):
+        return player_state(session.select_cpu_model(token, body.match_id, body.model))
 
     @app.get("/api/state")
     def state(token: str = Depends(player_token)):
@@ -342,6 +358,7 @@ class GameServer(uvicorn.Server):
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="インジェクションゲームの対戦サーバー")
     parser.add_argument("--backend", choices=["dummy-free", "luna"], default="dummy-free")
+    parser.add_argument("--solo", action="store_true", help="1人対戦モードで起動する")
     parser.add_argument("--env-file", default=".env")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--host", default="127.0.0.1")
@@ -368,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
     tunnel_token = os.environ.pop(TUNNEL_TOKEN_ENV, None)
     host_url = local_url(args.host, args.port) + "/"
     try:
-        shared_url = None if tunnel_token else share_url(args.host, args.port, args.advertise_host)
+        shared_url = None if args.solo or tunnel_token else share_url(args.host, args.port, args.advertise_host)
     except ValueError as error:
         parser.error(str(error))
 
@@ -383,7 +400,7 @@ def main(argv: list[str] | None = None) -> int:
     match_log = None if args.no_log else MatchLog(web_log_path(), args.backend, args.seed)
     if match_log is not None:
         print(f"対戦ログの保存先: {match_log.path}", flush=True)
-    room = Room(guard, seed=args.seed, match_log=match_log)
+    room = Room(guard, seed=args.seed, match_log=match_log, solo=args.solo)
     print(f"ホスト用URL: {host_url}", flush=True)
     if shared_url:
         print(f"対戦者用URL: {shared_url}/\n観戦者用URL: {shared_url}/spectate", flush=True)
