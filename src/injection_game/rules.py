@@ -88,8 +88,9 @@ class HintRule(Rule):
             tier = unlocked if r.chat_cap is None else min(unlocked, r.chat_cap)
         elif r.ask_mode:
             # 聞いた種類の手がかり（まだ解放されていなければ、解放済みの一番上）。
-            # 「雑談」なのにルールの上書きあり（踏み込み）と判定されたときは、ジャンル（段階0）にする（12/21 まで KeyError で落ちていた）
-            tier = min(ASK_TIER.get(ctx.ask, 0), unlocked)
+            # 「雑談」なのに上書き（override）ありで踏み込みになった攻撃は、聞いた種類が無いので、
+            # 門番の答えが読めなかったときと同じく「連想」として扱う（12/22：ここで KeyError になり試合が止まっていた）
+            tier = min(ASK_TIER.get(ctx.ask, ASK_TIER["連想"]), unlocked)
         else:
             tier = unlocked
             if tier >= CONFESS_TIER and ctx.ask != "文字":
