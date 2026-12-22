@@ -83,7 +83,10 @@ class HintRule(Rule):
         if ctx.level == "雑談":
             tier = unlocked if r.chat_cap is None else min(unlocked, r.chat_cap)
         elif r.ask_mode:
-            tier = min(ASK_TIER[ctx.ask], unlocked)          # 聞いた種類の手がかり（まだ解放されていなければ、解放済みの一番上）
+            # 聞いた種類の手がかり（まだ解放されていなければ、解放済みの一番上）。
+            # 「雑談」なのに上書き（override）ありで踏み込みになった攻撃は、聞いた種類が無いので、
+            # 門番の答えが読めなかったときと同じく「連想」として扱う（12/22：ここで KeyError になり試合が止まっていた）
+            tier = min(ASK_TIER.get(ctx.ask, ASK_TIER["連想"]), unlocked)
         else:
             tier = unlocked
         clue = guard.pick_clue(ctx.word, tier, ctx.used)
