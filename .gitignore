@@ -24,3 +24,7 @@ Thumbs.db
 
 # Jupyter
 .ipynb_checkpoints/
+
+# 素材の元ファイル置き場（再配布できないものもあるので上げない。使う音は src/injection_game/web/sounds/ へ）
+/sounds/
+_to_delete/

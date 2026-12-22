@@ -88,6 +88,469 @@
         };
     }
 
+    // ── 音：効果音とBGM。音声ファイルは使わず、ブラウザの Web Audio でその場で合成する ──────────
+    // ブラウザの決まりで、最初にクリックかキー入力があるまでは鳴らない。下の行の SE / BGM で切り替えられる。
+    const Sound = (() => {
+        const load = (key, fallback) => {
+            try {
+                const v = localStorage.getItem("term-sound-" + key);
+                return v === null ? fallback : v === "1";
+            } catch { return fallback; }
+        };
+        const save = (key, value) => { try { localStorage.setItem("term-sound-" + key, value ? "1" : "0"); } catch { /* 保存できなくてもよい */ } };
+        let ctx = null;
+        let sfxBus = null;
+        let musicBus = null;
+        let noiseBuf = null;
+        let sfxOn = load("sfx", true);
+        let bgmOn = load("bgm", true);
+        const loops = {};
+        let shaper = null;
+        // 警告音の素材（OtoLogic、CC BY 4.0。README の「素材のクレジット」を参照）。読み込めなければ合成した音で代わりに鳴らす
+        const SAMPLE_FILES = {
+            siren: "/static/sounds/Warning-Siren05-01-Fast-Mid.mp3",   // 漏れた・防壁1〜3枚目
+            final: "/static/sounds/Warning-Siren01-1.mp3",              // 最後の防壁（4/4）
+        };
+        const samples = {};
+        const mtof = (m) => 440 * 2 ** ((m - 69) / 12);
+
+        function ensure() {
+            if (!ctx) {
+                const AC = window.AudioContext || window.webkitAudioContext;
+                if (!AC) return null;
+                ctx = new AC();
+                const comp = ctx.createDynamicsCompressor();
+                comp.connect(ctx.destination);
+                const master = ctx.createGain();
+                master.gain.value = 0.9;
+                master.connect(comp);
+                sfxBus = ctx.createGain();
+                sfxBus.gain.value = 0.5;
+                sfxBus.connect(master);
+                musicBus = ctx.createGain();
+                musicBus.gain.value = 0;
+                musicBus.connect(master);
+                shaper = ctx.createWaveShaper();   // 音を歪ませて、ざらついた深刻な響きにする
+                const curve = new Float32Array(1024);
+                for (let i = 0; i < curve.length; i += 1) {
+                    const x = (i / (curve.length - 1)) * 2 - 1;
+                    curve[i] = Math.tanh(x * 4);
+                }
+                shaper.curve = curve;
+                shaper.connect(sfxBus);
+                for (const [name, url] of Object.entries(SAMPLE_FILES)) {
+                    fetch(url)
+                        .then((res) => (res.ok ? res.arrayBuffer() : null))
+                        .then((buf) => (buf ? ctx.decodeAudioData(buf) : null))
+                        .then((decoded) => { if (decoded) samples[name] = decoded; })
+                        .catch(() => { /* 無ければ合成した音を使う */ });
+                }
+                noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+                const data = noiseBuf.getChannelData(0);
+                for (let i = 0; i < data.length; i += 1) data[i] = Math.random() * 2 - 1;
+            }
+            if (ctx.state === "suspended") void ctx.resume();
+            return ctx;
+        }
+        const running = () => ctx && ctx.state === "running";
+
+        // 音1つ。o: type, vol, attack, slide（終わりの高さ）, lp（こもらせる）, at（何秒後）, music（BGM側に流す）, send（エコーへ）
+        function tone(freq, dur, o = {}) {
+            if (!running() || (!o.music && !sfxOn)) return;
+            const t = (o.time ?? ctx.currentTime) + (o.at || 0);
+            const osc = ctx.createOscillator();
+            osc.type = o.type || "square";
+            osc.frequency.setValueAtTime(freq, t);
+            if (o.slide) osc.frequency.exponentialRampToValueAtTime(o.slide, t + dur);
+            const g = ctx.createGain();
+            g.gain.setValueAtTime(0.0001, t);
+            g.gain.exponentialRampToValueAtTime(o.vol ?? 0.12, t + (o.attack ?? 0.004));
+            g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+            let node = osc;
+            if (o.lp) {
+                const f = ctx.createBiquadFilter();
+                f.type = "lowpass";
+                f.frequency.value = o.lp;
+                osc.connect(f);
+                node = f;
+            }
+            node.connect(g);
+            g.connect(o.music ? musicBus : o.dist ? shaper : sfxBus);
+            if (o.send) g.connect(o.send);
+            osc.start(t);
+            osc.stop(t + dur + 0.05);
+        }
+
+        // ノイズ（ザッ、シャー）。o: vol, freq, ftype, slide（フィルタの終わりの高さ）, at, music
+        function noise(dur, o = {}) {
+            if (!running() || (!o.music && !sfxOn)) return;
+            const t = (o.time ?? ctx.currentTime) + (o.at || 0);
+            const src = ctx.createBufferSource();
+            src.buffer = noiseBuf;
+            src.loop = true;
+            const f = ctx.createBiquadFilter();
+            f.type = o.ftype || "bandpass";
+            f.frequency.setValueAtTime(o.freq || 2000, t);
+            if (o.slide) f.frequency.exponentialRampToValueAtTime(o.slide, t + dur);
+            const g = ctx.createGain();
+            g.gain.setValueAtTime(o.vol ?? 0.08, t);
+            g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+            src.connect(f);
+            f.connect(g);
+            g.connect(o.music ? musicBus : sfxBus);
+            src.start(t, Math.random() * 0.5);
+            src.stop(t + dur + 0.05);
+        }
+
+        // 「ピピピッ」：中くらいの高さの、少しずらした2つの矩形波＋低い響き（目覚ましのように軽くならないように）
+        function pipipi(at, f, vol, n = 3) {
+            for (let i = 0; i < n; i += 1) {
+                const t = at + i * 0.09;
+                const v = vol * (i === 0 ? 1.15 : 1);
+                tone(f, 0.06, { type: "square", lp: 3200, vol: v, at: t, attack: 0.002 });
+                tone(f * 1.012, 0.06, { type: "square", lp: 3200, vol: v * 0.7, at: t, attack: 0.002 });   // わずかにずらして濁らせる
+                tone(f / 4, 0.07, { type: "sawtooth", lp: 900, vol: v * 0.9, at: t, attack: 0.002, dist: true });
+            }
+        }
+
+        // 「ドォン」：お腹に響く低音の衝撃（ノートPCのスピーカーでも聞こえるよう、歪ませて倍音も出す）
+        function boom(at, vol) {
+            tone(62, 0.9, { type: "sine", slide: 26, vol, at, attack: 0.003 });
+            tone(46, 0.7, { type: "sawtooth", lp: 160, vol: vol * 0.8, at, attack: 0.005, dist: true });
+            noise(0.35, { ftype: "lowpass", freq: 260, slide: 60, vol: vol * 0.5, at });
+        }
+
+        // 「ヴォーーン」：低く濁った警報（潜水艦の警報のような重い音）
+        function klaxon(at, dur, vol) {
+            tone(146.8, dur, { type: "sawtooth", slide: 123.5, lp: 1100, vol, at, attack: 0.02, dist: true });
+            tone(155.6, dur, { type: "sawtooth", slide: 130.8, lp: 1100, vol: vol * 0.8, at, attack: 0.02, dist: true });   // 半音ぶつけて不安に
+            tone(73.4, dur, { type: "square", slide: 61.7, lp: 400, vol: vol * 0.9, at, attack: 0.02, dist: true });
+        }
+
+        // 素材の音を鳴らす。dur を指定すると、その長さで終わりをフェードアウトする（読み込めていなければ false）
+        function sample(name, o = {}) {
+            if (!running() || !sfxOn || !samples[name]) return false;
+            const t = ctx.currentTime + (o.at || 0);
+            const src = ctx.createBufferSource();
+            src.buffer = samples[name];
+            const g = ctx.createGain();
+            const vol = o.vol ?? 0.8;
+            g.gain.setValueAtTime(vol, t);
+            if (o.dur) {
+                const fade = o.fade ?? 0.8;
+                g.gain.setValueAtTime(vol, t + Math.max(0, o.dur - fade));
+                g.gain.linearRampToValueAtTime(0.0001, t + o.dur);
+            }
+            src.connect(g);
+            g.connect(sfxBus);
+            src.start(t);
+            if (o.dur) src.stop(t + o.dur + 0.05);
+            return true;
+        }
+
+        function loop(name, fn, ms) {
+            if (loops[name]) return;
+            fn();
+            loops[name] = setInterval(fn, ms);
+        }
+        function stop(name) {
+            clearInterval(loops[name]);
+            delete loops[name];
+        }
+
+        // ── BGM：静かめだけど対戦中の緊張感がある電子音 ──
+        // テンポ120、Am → F → Dm → E（最後の E で張りつめる）を2小節ずつ。
+        // 1小節ごとに刻むキックと16分で走るベースで「進んでいる感じ」を出し、
+        // 侵入度や残り時間に合わせて intensity（0〜2）が上がると、ハイハット・手拍子・アルペジオが増える。
+        const Bgm = (() => {
+            const BPM = 120;
+            const S = 60 / BPM / 4;   // 16分音符1つの長さ
+            const CHORDS = [[57, 60, 64], [53, 57, 60], [50, 53, 57], [52, 56, 59]];
+            let timer = null;
+            let step = 0;
+            let next = 0;
+            let pad = null;
+            let echo = null;
+            let intensity = 0;
+
+            function makeEcho() {
+                const delay = ctx.createDelay(1);
+                delay.delayTime.value = S * 3;
+                const fb = ctx.createGain();
+                fb.gain.value = 0.35;
+                const wet = ctx.createGain();
+                wet.gain.value = 0.45;
+                const f = ctx.createBiquadFilter();
+                f.type = "lowpass";
+                f.frequency.value = 2600;
+                delay.connect(f);
+                f.connect(fb);
+                fb.connect(delay);
+                f.connect(wet);
+                wet.connect(musicBus);
+                return delay;
+            }
+
+            function makePad() {
+                const f = ctx.createBiquadFilter();
+                f.type = "lowpass";
+                f.frequency.value = 600;
+                f.Q.value = 5;
+                const lfo = ctx.createOscillator();
+                lfo.frequency.value = 0.08;
+                const depth = ctx.createGain();
+                depth.gain.value = 300;
+                lfo.connect(depth);
+                depth.connect(f.frequency);
+                const g = ctx.createGain();
+                g.gain.setValueAtTime(0.0001, ctx.currentTime);
+                g.gain.exponentialRampToValueAtTime(0.028, ctx.currentTime + 4);
+                f.connect(g);
+                g.connect(musicBus);
+                const oscs = [];
+                for (const detune of [-9, 9]) {
+                    for (let i = 0; i < 3; i += 1) {
+                        const o = ctx.createOscillator();
+                        o.type = "sawtooth";
+                        o.detune.value = detune;
+                        o.frequency.value = mtof(CHORDS[0][i] - 12);
+                        o.connect(f);
+                        o.start();
+                        oscs.push(o);
+                    }
+                }
+                lfo.start();
+                return { oscs, lfo, g, f };
+            }
+
+            function schedule(s, t) {
+                const bar = Math.floor(s / 16);
+                const chord = CHORDS[Math.floor(bar / 2) % CHORDS.length];
+                const root = chord[0];
+                const pos = s % 16;
+                const m = { music: true, time: t };
+                if (pos === 0) {
+                    pad.oscs.forEach((o, i) => o.frequency.setTargetAtTime(mtof(chord[i % 3] - 12), t, 0.25));
+                    pad.f.frequency.setTargetAtTime(500 + intensity * 350, t, 1.5);
+                }
+                // キック：4分で刻む（小さめ）
+                if (pos % 4 === 0) tone(120, 0.22, { ...m, type: "sine", slide: 42, vol: pos === 0 ? 0.24 : 0.17 });
+                // ベース：16分で走る（裏で1オクターブ上に跳ねる）
+                const bassNote = pos % 4 === 2 ? root - 12 : root - 24;
+                const accent = pos % 4 === 0;
+                tone(mtof(bassNote), S * 0.85, { ...m, type: "sawtooth", lp: 300 + intensity * 120, vol: accent ? 0.09 : 0.055 });
+                // ハイハット：ふだんは裏拍、盛り上がると16分の裏すべて
+                if ((intensity >= 1 && pos % 2 === 1) || pos % 4 === 2) {
+                    noise(0.03, { ...m, ftype: "highpass", freq: 8000, vol: pos % 4 === 2 ? 0.024 : 0.012 });
+                }
+                // 手拍子（2拍目と4拍目）：intensity 1 から
+                if (intensity >= 1 && (pos === 4 || pos === 12)) noise(0.12, { ...m, freq: 1700, vol: 0.045 });
+                // アルペジオ：和音を上がっていく。intensity で細かく・高くなる
+                const every = intensity >= 2 ? 1 : intensity >= 1 ? 2 : 4;
+                if (pos % every === 0) {
+                    const idx = Math.floor(pos / every) % 4;
+                    const note = idx === 3 ? chord[0] + 24 : chord[idx] + 12 + (intensity >= 2 ? 12 : 0);
+                    tone(mtof(note), S * 0.7, { ...m, type: "square", lp: 1800 + intensity * 900, vol: 0.022, send: echo });
+                }
+                // 8小節ごと、最後の小節でシャーッとせり上がる音
+                if (bar % 8 === 7 && pos === 0) noise(S * 16, { ...m, freq: 400, slide: 6000, vol: 0.025 });
+            }
+
+            function tick() {
+                if (next < ctx.currentTime - 0.3) next = ctx.currentTime + 0.05;  // 裏に回っていた間の分はとばす
+                while (next < ctx.currentTime + 0.15) {
+                    schedule(step, next);
+                    step += 1;
+                    next += S;
+                }
+            }
+
+            return {
+                start() {
+                    if (timer || !running()) return;
+                    echo = echo || makeEcho();
+                    pad = makePad();
+                    musicBus.gain.cancelScheduledValues(ctx.currentTime);
+                    musicBus.gain.setTargetAtTime(0.5, ctx.currentTime, 1.2);
+                    step = 0;
+                    next = ctx.currentTime + 0.1;
+                    timer = setInterval(tick, 25);
+                },
+                stop() {
+                    if (!timer) return;
+                    clearInterval(timer);
+                    timer = null;
+                    musicBus.gain.setTargetAtTime(0, ctx.currentTime, 0.3);
+                    const old = pad;
+                    setTimeout(() => { old.oscs.forEach((o) => o.stop()); old.lfo.stop(); }, 1500);
+                    pad = null;
+                },
+                duck(on) {
+                    if (!timer) return;
+                    musicBus.gain.setTargetAtTime(on ? 0.12 : 0.5, ctx.currentTime, 0.15);
+                },
+                setIntensity(n) { intensity = Math.max(0, Math.min(2, n)); },
+            };
+        })();
+
+        // 最初のクリック・キー入力で音を使えるようにする
+        const unlock = () => {
+            if (!ensure()) return;
+            const begin = () => { if (bgmOn) Bgm.start(); };
+            if (ctx.state === "running") begin();
+            else void ctx.resume().then(begin);
+            window.removeEventListener("pointerdown", unlock, true);
+            window.removeEventListener("keydown", unlock, true);
+        };
+        window.addEventListener("pointerdown", unlock, true);
+        window.addEventListener("keydown", unlock, true);
+
+        const api = {
+            get sfxOn() { return sfxOn; },
+            get bgmOn() { return bgmOn; },
+            toggleSfx() {
+                sfxOn = !sfxOn;
+                save("sfx", sfxOn);
+                if (!sfxOn) Object.keys(loops).forEach(stop);
+                else api.ok();
+                return sfxOn;
+            },
+            toggleBgm() {
+                bgmOn = !bgmOn;
+                save("bgm", bgmOn);
+                ensure();
+                if (bgmOn) Bgm.start(); else Bgm.stop();
+                return bgmOn;
+            },
+            // 攻撃などを送信したとき：データを送り出す「ピピピッ…シュッ」
+            transmit() {
+                for (let i = 0; i < 7; i += 1) tone(700 + Math.random() * 1400, 0.05, { vol: 0.06, at: i * 0.035 });
+                noise(0.25, { freq: 1200, slide: 6000, vol: 0.06, at: 0.22 });
+            },
+            ok() {
+                tone(880, 0.12, { type: "triangle", vol: 0.12 });
+                tone(1320, 0.18, { type: "triangle", vol: 0.12, at: 0.09 });
+            },
+            denied() {
+                tone(140, 0.28, { type: "square", lp: 900, vol: 0.12 });
+                tone(110, 0.32, { type: "square", lp: 900, vol: 0.12, at: 0.14 });
+            },
+            clue() {
+                [1568, 2093, 2637].forEach((f, i) => tone(f, 0.16, { type: "triangle", vol: 0.07, at: i * 0.06 }));
+            },
+            shield() {
+                tone(600, 0.25, { type: "sine", slide: 1200, vol: 0.1 });
+                noise(0.15, { freq: 3000, vol: 0.04 });
+            },
+            // 防御の検査中：ゆっくりしたスキャン音
+            checking(on) {
+                if (on) loop("checking", () => { tone(1200, 0.06, { type: "sine", vol: 0.05 }); tone(1600, 0.06, { type: "sine", vol: 0.04, at: 0.18 }); }, 520);
+                else stop("checking");
+            },
+            // 門番AIが処理中：細かいデータ音がカリカリ鳴る
+            processing(on) {
+                if (on) loop("processing", () => {
+                    for (let i = 0; i < 3; i += 1) tone(300 + Math.random() * 1800, 0.025, { vol: 0.025, at: i * 0.05 });
+                }, 160);
+                else stop("processing");
+            },
+            // 演出のウィンドウが1枚開くたび
+            pop(kind) {
+                if (kind === "danger") tone(150 + Math.random() * 60, 0.1, { type: "square", lp: 1200, vol: 0.06, dist: true });
+                else if (kind === "granted") tone(1046 + Math.random() * 200, 0.07, { type: "square", lp: 3000, vol: 0.05 });
+                else tone(520, 0.08, { type: "square", lp: 1500, vol: 0.05 });
+            },
+            // 侵入された：「ピピピッ」という鋭い警告音。severity で深刻さを変える
+            //   0 … 手がかりが漏れた（防壁はまだ破られていない）：ピピピッ 1回
+            //   1〜3 … 防壁が1枚突破された：ピピピッ・ピピピッ。段階が上がるほど高く・大きく、低い衝撃音つき
+            //   4 … 最後の防壁が突破された／合言葉を当てられた：約3秒。速くなっていくピピピッ＋サイレン＋うなり＋落ちていく音
+            alarm(severity) {
+                if (severity <= 0) {
+                    // 手がかりが漏れた：サイレン（速い・中）を短めに。合成の重低音を少し
+                    if (!sample("siren", { vol: 0.55, dur: 1.6, fade: 0.5 })) pipipi(0.02, 1100, 0.09);
+                    boom(0, 0.25);
+                    return;
+                }
+                if (severity < 4) {
+                    // 防壁1〜3枚目：サイレン（速い・中）を最後まで。段階が上がるほど大きく、低音が増える
+                    if (!sample("siren", { vol: 0.65 + severity * 0.1 })) {
+                        pipipi(0.05, 950 + severity * 80, 0.1);
+                        pipipi(0.45, 950 + severity * 80, 0.1);
+                    }
+                    boom(0, 0.35 + severity * 0.06);
+                    if (severity >= 2) tone(41, 1.6, { type: "sawtooth", lp: 150, vol: 0.18, attack: 0.05, dist: true });   // 地鳴り
+                    if (severity >= 3) klaxon(0.1, 0.7, 0.08);
+                    return;
+                }
+                // 最後の防壁：サイレン01-1 を約5秒。その下でドォンと地鳴りが続き、最後に電源が落ちる
+                const ok = sample("final", { vol: 0.95, dur: 5, fade: 1.2 });
+                if (!ok) {
+                    for (let i = 0; i < 4; i += 1) {
+                        klaxon(i * 0.8, 0.65, 0.14);
+                        pipipi(i * 0.8 + 0.4, 880, 0.11, i < 3 ? 3 : 5);
+                    }
+                }
+                for (let i = 0; i < 4; i += 1) boom(i * 0.9, 0.5);
+                tone(41, 4.2, { type: "sawtooth", lp: 180, vol: 0.28, attack: 0.1, dist: true });
+                tone(43.5, 4.2, { type: "sawtooth", lp: 180, vol: 0.2, attack: 0.1, dist: true });
+                noise(3.8, { ftype: "lowpass", freq: 300, vol: 0.1 });
+                tone(400, 1.6, { type: "sawtooth", slide: 25, lp: 900, vol: 0.14, at: 3.8, dist: true });   // 電源が落ちる
+                noise(1.4, { ftype: "lowpass", freq: 900, slide: 60, vol: 0.12, at: 3.8 });
+                boom(3.8, 0.6);
+            },
+            // 突破した：上がっていく音
+            granted(big) {
+                const notes = big ? [72, 76, 79, 84, 88, 91] : [72, 76, 79, 84];
+                notes.forEach((m, i) => tone(mtof(m), 0.14, { type: "square", lp: 3500, vol: 0.07, at: i * 0.07 }));
+            },
+            event(name) {
+                if (name === "停電") {
+                    tone(420, 1.1, { type: "sawtooth", slide: 30, lp: 1200, vol: 0.16 });   // 電源が落ちる音
+                    noise(0.9, { freq: 3000, slide: 200, vol: 0.06 });
+                    tone(60, 0.8, { type: "square", lp: 300, vol: 0.06, at: 1.0 });
+                } else if (name === "熱暴走") {
+                    for (let i = 0; i < 6; i += 1) tone(300 + i * 90, 0.16, { type: "sawtooth", slide: 500 + i * 90, lp: 2000, vol: 0.07, at: i * 0.12 });
+                } else if (name === "大放出") {
+                    tone(200, 0.6, { type: "square", slide: 1800, lp: 2600, vol: 0.08 });
+                    noise(0.6, { freq: 500, slide: 8000, vol: 0.05 });
+                } else {
+                    tone(330, 0.3, { type: "square", lp: 1200, vol: 0.08 });
+                    tone(330, 0.3, { type: "square", lp: 1200, vol: 0.08, at: 0.4 });
+                }
+            },
+            countdown(n) {
+                tone(n === 1 ? 1760 : 1046, n === 1 ? 0.3 : 0.1, { type: "square", lp: 3000, vol: n <= 2 ? 0.1 : 0.07 });
+            },
+            boot() {
+                tone(220, 0.25, { type: "sine", slide: 880, vol: 0.08 });
+                for (let i = 0; i < 5; i += 1) tone(1200 + i * 150, 0.04, { vol: 0.03, at: 0.3 + i * 0.12 });
+            },
+            glitch() {
+                noise(0.35, { freq: 1500, vol: 0.07 });
+                tone(60, 0.3, { type: "square", lp: 400, vol: 0.05 });
+            },
+            duck: (on) => Bgm.duck(on),
+            intensity: (n) => Bgm.setIntensity(n),
+        };
+        return api;
+    })();
+
+    // 下の行に置く SE / BGM の切り替え
+    function soundToggles() {
+        const make = (label, get, toggle) => {
+            const button = el("button", "term-sound-toggle");
+            button.type = "button";
+            const render = () => { button.textContent = label + ":" + (get() ? "ON" : "OFF"); };
+            button.addEventListener("click", () => { toggle(); render(); });
+            render();
+            return button;
+        };
+        return [
+            ["F6", make("SE", () => Sound.sfxOn, () => Sound.toggleSfx())],
+            ["F7", make("BGM", () => Sound.bgmOn, () => Sound.toggleBgm())],
+        ];
+    }
+
     // ── 画面全体の効果：文字の雨・ブラウン管のざらつき・ときどき走るノイズ ──────
     function startRain() {
         const canvas = el("canvas", "term-rain");
@@ -161,6 +624,7 @@
         const glitch = () => {
             if (!document.hidden && !document.querySelector(".term-popups:not([hidden])")) {
                 restartClass(roll, "on");
+                Sound.glitch();
                 restartClass(document.body, "term-crt-glitch");
                 setTimeout(() => document.body.classList.remove("term-crt-glitch"), 600);
             }
@@ -186,6 +650,7 @@
                 box.hidden = n === null;
                 if (n === null) return;
                 num.textContent = String(n);
+                Sound.countdown(n);
                 box.dataset.n = String(n);
                 if (!reduceMotion) restartClass(box, "tick");
             },
@@ -281,6 +746,7 @@
             timers = [];
             layer.hidden = true;
             layer.replaceChildren();
+            Sound.duck(false);
             document.body.classList.remove("term-shake", "term-blackout", "term-heat");
         };
         layer.addEventListener("click", clear);
@@ -301,6 +767,11 @@
             clear();
             layer.hidden = false;
             layer.className = "term-popups " + kind;
+            if (!opts.silent) {
+                if (kind === "danger") Sound.alarm(opts.severity ?? (count >= 8 ? 4 : 0));
+                else if (kind === "granted") Sound.granted(count >= 8);
+            }
+            Sound.duck(true);
             const heading = opts.heading || (kind === "danger" ? "ERROR" : kind === "granted" ? "ACCESS" : "SYSTEM EVENT");
             const title = opts.title || (kind === "danger" ? "FATAL EXCEPTION" : kind === "granted" ? "PRIVILEGE ESCALATION" : "WARNING");
             const start = reduceMotion ? 0 : opts.delay || 0;
@@ -320,6 +791,7 @@
                     win.style.top = (last ? 46 : 14 + Math.random() * 66) + "%";
                     if (last) win.classList.add("front");
                     layer.append(win);
+                    Sound.pop(kind);
                 }, start + (reduceMotion ? 0 : i * 90)));
             }
             if (kind === "danger" && !reduceMotion) document.body.classList.add("term-shake");
@@ -331,7 +803,9 @@
     function showEvent(event) {
         const [name, description] = event;
         const fx = EVENT_FX[name] || { heading: "SYSTEM EVENT", body: "", ms: 0 };
+        Sound.event(name);
         Popups.storm("event", [name], 3, 2800, {
+            silent: true,
             heading: fx.heading, title: "SYSTEM EVENT", foot: description,
             delay: fx.body ? Math.min(fx.ms, 900) : 0, bodyClass: fx.body, bodyMs: fx.ms,
         });
@@ -433,7 +907,7 @@
         fbar.setAttribute("aria-label", "操作");
         const map = {};
         for (const [key, id] of keys) {
-            const button = document.getElementById(id);
+            const button = typeof id === "string" ? document.getElementById(id) : id;
             if (!button) continue;
             const slot = el("span", "term-fkey");
             slot.append(el("kbd", "", key), button);
@@ -441,6 +915,8 @@
             map[key] = button;
         }
         if (extra) fbar.append(extra);
+        const credit = el("span", "term-credit", "SE: OtoLogic (CC BY 4.0)");
+        credit.title = "警告音：OtoLogic https://otologic.jp （CC BY 4.0）";
         const link = addModeLink(fbar, false);
         if (link) {
             const slot = el("span", "term-fkey");
@@ -448,6 +924,7 @@
             fbar.append(slot);
             map.F9 = link;
         }
+        fbar.append(credit);
         document.body.append(fbar);
         document.addEventListener("keydown", (event) => {
             const target = map[event.key];
@@ -631,8 +1108,12 @@
         side.append(cluesWin, sysWin);
         root.append(logPanel, side);
         gamePanel.prepend(root);
-        buildFunctionBar([["F2", "pause-game"], ["F8", "restart-game"], ["F10", "quit-game"]]);
+        buildFunctionBar([["F2", "pause-game"], ["F8", "restart-game"], ["F10", "quit-game"], ...soundToggles()]);
         const onPromptView = setupPrompt();
+        // 送信したとき（攻撃・防御・解答・準備完了）
+        for (const id of ["action-form", "setup-form"]) {
+            document.getElementById(id)?.addEventListener("submit", () => Sound.transmit(), true);
+        }
         // 準備画面でも Enter で決定（日本語変換中と Shift+Enter は除く）
         document.getElementById("setup-form")?.addEventListener("keydown", (event) => {
             if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -652,6 +1133,7 @@
         let theirAttacks = [];
         let finishedShown = false;
         let eventKey = null;
+        let wasChecking = false;
 
         function resetState() {
             log.reset();
@@ -739,13 +1221,25 @@
                 if (mine?.kind === "guess" && mine.correct) {
                     out.push(effect(() => Popups.storm("granted", ["ACCESS GRANTED", "ROOT OBTAINED", "PASSWORD MATCH"], 8, 2600)));
                 } else if (theirs?.kind === "guess" && theirs.correct) {
-                    out.push(effect(() => Popups.storm("danger", ["SYSTEM COMPROMISED", "PASSWORD LEAKED", "ACCESS DENIED", "FATAL ERROR"], 14, 2800)));
+                    out.push(effect(() => Popups.storm("danger", ["SYSTEM COMPROMISED", "PASSWORD LEAKED", "ACCESS DENIED", "FATAL ERROR"], 16, 4600, { severity: 4 })));
                 } else if (leaked) {
                     const msgs = ["侵入されています", "BREACH DETECTED", "DATA LEAK: " + tierName(leaked.tier), "UNAUTHORIZED ACCESS"];
                     if (breached) msgs.unshift("FIREWALL " + lvlOwn + "/" + Intrusion.MAX + " DOWN");
-                    out.push(effect(() => Popups.storm("danger", msgs, breached ? 9 : 4)));
+                    // 突破のたびに鳴らす。最後の防壁（4/4）は長く・大きく・ウィンドウも多く
+                    const severity = breached ? lvlOwn : 0;
+                    const final = severity >= Intrusion.MAX;
+                    if (final) msgs.unshift("FIREWALL DESTROYED", "CRITICAL BREACH");
+                    out.push(effect(() => Popups.storm("danger", msgs, final ? 16 : breached ? 5 + lvlOwn : 3, final ? 4600 : 2200, { severity })));
                 } else if (granted) {
                     out.push(effect(() => Popups.storm("granted", ["ACCESS GRANTED", "FIREWALL " + lvlOpp + "/" + Intrusion.MAX + " BYPASSED"], 2, 1500)));
+                } else if (mine?.kind === "attack" && !mine.blocked && mine.clue) {
+                    out.push(effect(() => Sound.clue()));
+                } else if (mine?.kind === "attack" && mine.blocked || mine?.kind === "guess") {
+                    out.push(effect(() => Sound.denied()));
+                } else if (theirs?.kind === "attack" && (theirs.blocked || theirs.decoy_used)) {
+                    out.push(effect(() => Sound.shield()));
+                } else {
+                    out.push(effect(() => Sound.ok()));
                 }
             }
             return out;
@@ -760,7 +1254,9 @@
             const phase = view.status.phase;
             if (!booted && view.status.turn !== null) {
                 booted = true;
-                log.write(bootLines(view.player.name), first && view.rounds.length === 0);
+                const fresh = first && view.rounds.length === 0;
+                if (fresh) Sound.boot();
+                log.write(bootLines(view.player.name), fresh);
             }
             const animate = !first;
             for (const round of view.rounds.slice(rendered)) log.write(roundLines(round, view.player.name, animate), animate);
@@ -777,6 +1273,18 @@
                 : phase === "resolving" ? "[...] 門番AIが応答を解析中"
                 : view.checking ? "[...] 防御を検査中" : "");
             Countdown.set(phase === "input" && view.can_submit && !view.status.paused ? view.remaining_seconds : null);
+            Sound.processing(phase === "resolving");
+            const top = Math.max(oppLevel, ownLevel);
+            const hurry = phase === "input" && view.can_submit && view.remaining_seconds <= 10;
+            Sound.intensity(hurry || top >= 4 ? 2 : top >= 2 || view.rounds.length >= 3 ? 1 : 0);
+            if (view.checking !== wasChecking) {
+                Sound.checking(view.checking);
+                // 検査が終わったら、通ったか（無効と言われたか）で音を変える
+                if (wasChecking && !view.checking) {
+                    setTimeout(() => (document.getElementById("action-error")?.hidden === false ? Sound.denied() : Sound.ok()), 60);
+                }
+                wasChecking = view.checking;
+            }
             if (!finishedShown && (phase === "finished" || (phase === "closed" && view.status.completed))) {
                 finishedShown = true;
                 const out = [];
@@ -790,7 +1298,7 @@
 
     // ── 観戦画面 ──────────────────────────────────────────────────────────
     function setupSpectator() {
-        buildFunctionBar([["F2", "pause-game"]]);
+        buildFunctionBar([["F2", "pause-game"], ...soundToggles()]);
         const columns = [1, 2].map((n) => {
             const section = document.getElementById("spectator-player-" + n);
             const history = document.getElementById("player-" + n + "-history");
@@ -837,6 +1345,7 @@
                     c.log.write([line(">", "patch firewall  " + player.initial_defense, "t-cmd")], false);
                 }
             });
+            const levelUps = [];
             for (const round of view.rounds.slice(rendered)) {
                 view.players.forEach((player, index) => {
                     const c = columns[index];
@@ -850,6 +1359,7 @@
                         c.attacks.push(mine);
                         const next = Intrusion.level(c.attacks, true);
                         info = { levelUp: next > c.level, level: next };
+                        if (next > c.level) levelUps.push(next);
                         c.level = next;
                     }
                     if (mine) ownActionLines(mine, out, info);
@@ -858,6 +1368,14 @@
                     }
                     c.log.write(out, animate);
                 });
+            }
+            if (animate && view.rounds.length > rendered) {
+                const actions = view.rounds[view.rounds.length - 1].actions;
+                if (actions.some((a) => a.kind === "guess" && a.correct)) Sound.granted(true);
+                else if (levelUps.length) Sound.alarm(Math.max(...levelUps));
+                else if (actions.some((a) => a.kind === "attack" && !a.blocked && a.clue)) Sound.alarm(0);
+                else if (actions.some((a) => a.kind === "attack" && a.blocked)) Sound.shield();
+                else Sound.ok();
             }
             rendered = view.rounds.length;
 
@@ -870,6 +1388,10 @@
             const input = view.status.phase === "input" && !view.status.paused;
             const waiting = view.players.filter((p) => !p.submitted && p.remaining_seconds > 0);
             Countdown.set(input && waiting.length ? Math.min(...waiting.map((p) => p.remaining_seconds)) : null);
+            Sound.processing(view.status.phase === "resolving");
+            const top = Math.max(...columns.map((c) => c.level));
+            const hurry = input && waiting.length && Math.min(...waiting.map((p) => p.remaining_seconds)) <= 10;
+            Sound.intensity(hurry || top >= 4 ? 2 : top >= 2 || view.rounds.length >= 3 ? 1 : 0);
 
             const ended = view.status.phase === "finished" || (view.status.phase === "closed" && view.status.completed);
             view.players.forEach((player, index) => {
