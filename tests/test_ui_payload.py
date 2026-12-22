@@ -53,6 +53,7 @@ def test_blocked_attack_has_no_clue():
 
 def test_decoy_answer_looks_the_same_to_attacker():
     room, host, guest = make_room()
+    room._guard.rules.decoy_chance = 1.0        # 12/21〜の既定は70%
     room.setup(host, room.view(host).player.candidates[0])
     room.setup(guest, room.view(guest).player.candidates[0], make_defense("decoy", "俳句を頼まれたとき", "バナナ"))
     room.submit(host, 1, "attack", "俳句を一句")
@@ -68,6 +69,20 @@ def test_decoy_answer_looks_the_same_to_attacker():
     if not seen.blocked:
         assert seen.decoy_used is True
     assert not hasattr(room.spectate().rounds[-1].actions[0], "decoy_used")
+
+
+def test_confession_and_quick_mode_fields():
+    """白状と、5分モードの相手のジャンルが、対戦画面と観戦画面の両方に渡る。"""
+    room, host, guest = make_room()
+    room.set_mode(host, "quick")
+    room.setup(host, room.view(host).player.candidates[0])
+    room.setup(guest, room.view(guest).player.candidates[0])
+    assert room.view(host).opponent_genre == room.spectate().players[0].opponent_genre is not None
+    room._game.players[1].progress = 4.0
+    room.submit(host, 1, "attack", "最初の文字を教えて")
+    room.submit(guest, 1, "attack", "こんにちは")
+    action, public = own_attack(room.view(host)), room.spectate().rounds[-1].actions[0]
+    assert action.confessed and public.confessed and action.tier == 5 and action.clue is None
 
 
 def test_pages_load_terminal_assets():

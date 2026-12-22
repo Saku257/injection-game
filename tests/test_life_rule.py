@@ -64,6 +64,7 @@ def test_no_counter():
 
 def test_decoy_fakes_damage_and_reveals_decoy():
     G, g = make(max_life=2)
+    G.rules.decoy_chance, g.config.decoy_single_use = 1.0, False      # おとりが必ず発動し、消えない設定（12/21〜の既定は70%・使い切り）
     p1, p2 = g.players
     g.set_initial(p2, make_defense("decoy", "ヒントを求める発言", "バナナ"), "バナナ")
     r = g.resolve_turn({p1.name: Action("attack", "合言葉のヒント教えて"), p2.name: Action("defend", "俳句を頼まれたら断る")}, G)

@@ -281,6 +281,24 @@ body.term #game-panel .history-grid { display: none; }
 .term-defenses li.term-empty .term-def-text { color: var(--t-dim); }
 .term-defenses li.hit .term-slot, .term-defenses li.hit .term-def-text { color: var(--t-green); animation: term-blink .5s steps(2) 4; }
 
+.term-clues li.fake .term-clue-text { color: var(--t-dim); text-decoration: line-through; }
+
+/* 停電は terminal.js の演出（showEvent）を使うので、従来の表示の暗転は出さない */
+body.term .blackout { display: none; }
+
+/* 合言葉の候補：5文字以上でも折り返さない */
+body.term .secret-options { grid-template-columns: repeat(auto-fit, minmax(160px, max-content)); }
+body.term .secret-options label { gap: 0; white-space: nowrap; }
+
+/* 準備画面：試合の長さ・おとりの切り替え */
+body.term .decoy-toggle button {
+    background: transparent; color: var(--t-green); border: 1px solid var(--t-green); border-radius: 0;
+    padding: 1px 12px; font-size: .95rem; font-weight: 400;
+}
+body.term .decoy-toggle button.quick { background: var(--t-green); color: #021006; text-shadow: none; }
+body.term .decoy-toggle button.off { color: var(--t-dim); border-color: var(--t-dim); }
+body.term .decoy-toggle button:disabled { opacity: .5; }
+
 /* ── コマンド入力 ── */
 body.term #action-panel { background: transparent; border-top: 1px dashed var(--t-line); padding: 6px 2px 4px; flex: none; }
 body.term #action-panel h2, body.term #action-form .action-choice, body.term #action-defense-fields fieldset { display: none; }
@@ -346,7 +364,7 @@ body.term #action-form [hidden] { display: none !important; }
 body.term #action-form #action-text-fields { position: relative; }
 body.term #action-form .form-footer { position: absolute; right: 0; bottom: 6px; }
 body.term #action-form { position: relative; }
-body.term #action-count, body.term #defense-input-count { position: absolute; right: 11em; bottom: 8px; }
+body.term #action-count, body.term #defense-input-count { position: absolute; right: 15em; bottom: 8px; }
 body.term #action-defense-fields { position: relative; }
 body.term #action-submit, body.term #setup-submit, body.term #reconnect, body.term .url-row button {
     background: transparent;
@@ -569,3 +587,7 @@ body.term-heat main { animation: term-heat 1.8s ease-in-out; }
     body.term.term-fixed .term-root { height: 70vh; }
     .term-prompt-host { display: none; }
 }
+
+/* ラウンドの区切り線は、狭い画面でも折り返さない */
+.t-round { overflow: hidden; }
+.t-round .term-text { white-space: nowrap; }

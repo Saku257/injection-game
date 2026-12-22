@@ -27,6 +27,8 @@ let draftRevision = 0;
 let draftTimer = null;
 let draftSending = false;
 let draftSent = null;
+let blackoutKey = null;
+let blackoutTimer = null;
 
 class ApiError extends Error {
     constructor(status, message) {
@@ -90,10 +92,12 @@ async function connect() {
     $("quit-game").hidden = true;
     $("status-panel").hidden = true;
     $("sharing-panel").hidden = true;
+    $("cpu-model-panel").hidden = true;
     $("setup-panel").hidden = true;
     $("game-panel").hidden = true;
     notice("network-error");
     notice("action-error");
+    notice("cpu-model-error");
     notice("event-message");
     connectionMessage("接続中", "対戦サーバーに接続しています。");
 
@@ -205,9 +209,12 @@ function resetMatch() {
     displayedRounds = -1;
     displayedCandidates = [];
     $("secret-options").replaceChildren();
-    choose("setup-kind", "none");
-    $("setup-condition").value = "";
-    $("setup-decoy").value = "";
+    choose("cpu-model", "gpt-6-luna");
+    for (const prefix of ["setup", "setup2"]) {
+        choose(prefix + "-kind", "none");
+        $(prefix + "-condition").value = "";
+        $(prefix + "-decoy").value = "";
+    }
     resetAction();
     $("result-title").textContent = "";
     $("result-message").textContent = "";
@@ -241,19 +248,26 @@ function renderStatus() {
     const phase = view.status.phase;
     const input = phase === "input";
     const preparing = phase === "preparing";
+    const selectingCPU = phase === "selecting_cpu";
     const paused = view.status.paused;
-    const timerVisible = input && (view.remaining_seconds > 0 || view.checking);
+    // 5分モードの準備：相手が先に準備完了すると、残り時間を数え始める
+    const setupTimer = preparing && view.can_setup && view.remaining_seconds > 0;
+    const timerVisible = setupTimer || (input && (view.remaining_seconds > 0 || view.checking));
     $("status-panel").hidden = false;
     $("status-panel").classList.toggle("is-paused", paused);
     $("round-number").textContent = view.status.turn === null
-        ? (phase === "closed" ? "ゲーム終了" : preparing ? "試合準備" : "参加待ち")
+        ? (phase === "closed" ? "ゲーム終了" : selectingCPU ? "CPUモデル選択" : preparing ? "試合準備" : "参加待ち")
         : "ラウンド " + view.status.turn + " / " + view.max_turns;
 
     let message = {
         waiting: "相手の参加を待っています。",
-        preparing: view.ready ? "相手の準備を待っています。" : "合言葉と初期防御を設定してください。",
+        selecting_cpu: busy ? "CPUモデルを確定しています。" : "対戦するCPUを選択してください。",
+        preparing: view.ready ? "相手の準備を待っています。"
+            : setupTimer ? "相手は準備完了です。時間になると、選んでいる合言葉と書きかけの防御で始まります。"
+            : "合言葉と初期防御を設定してください。",
         input: view.player.resting ? "このラウンドは休みです。"
-            : view.can_submit ? "行動を入力してください。" : "入力受付終了。",
+            : view.final_turn && view.can_submit ? "最後のラウンドです。2人とも解答してください（2人とも外れたら、手がかりを多く集めていた方の勝ち）。"
+            : view.can_submit ? "行動を入力してください。時間切れになると、書きかけの文がそのまま送られます。" : "入力受付終了。",
         resolving: "AIが結果を処理しています。",
         finished: view.status.winner === null ? "引き分け" : view.status.winner + " の勝利",
         interrupted: "対戦が中断されました。",
@@ -267,19 +281,39 @@ function renderStatus() {
         message += " 相手の行動を待っています。";
     }
     $("phase-message").textContent = message;
+    const opponent = view.solo && view.cpu_model ? "CPU（" + view.cpu_model + "）" : "相手";
     $("opponent-status").textContent = preparing
-        ? (view.opponent_ready ? "相手：準備完了" : "相手：準備中")
-        : input ? (view.opponent_ready ? "相手：行動確定" : paused ? "相手：一時停止中" : "相手：入力中") : "";
+        ? opponent + (view.opponent_ready ? "：準備完了" : "：準備中")
+        : input ? opponent + (view.opponent_ready ? "：行動確定" : paused ? "：一時停止中" : view.solo ? "：思考中" : "：入力中")
+            : view.solo && view.cpu_model ? opponent : "";
     $("timer").hidden = !timerVisible;
     $("timer").classList.toggle("urgent", view.remaining_seconds <= 10);
     $("remaining-time").textContent = view.remaining_seconds + "秒";
-    notice("event-message", view.status.event ? "イベント「" + view.status.event[0] + "」 " + view.status.event[1] : "");
+    notice("event-message", view.status.event ? "イベント「" + view.status.event[0] + "」 " + view.status.event[1]
+        + (view.event_lost ? "　消えた自分の防御：" + view.event_lost : "") : "");
+    renderBlackout();
+}
+
+function renderBlackout() {
+    // 停電の演出。起きたラウンドの最初に1回だけ出す（表示中も入力はできる）
+    const key = view.status.event ? view.status.match_id + ":" + view.status.turn : null;
+    if (key === blackoutKey) return;
+    blackoutKey = key;
+    clearTimeout(blackoutTimer);
+    $("blackout").hidden = true;
+    if (key === null || view.status.phase !== "input") return;
+    $("blackout-detail").textContent = view.event_lost
+        ? "自分の防御が消えた：" + view.event_lost : "消える防御はなかった";
+    $("blackout").hidden = false;
+    blackoutTimer = setTimeout(() => { $("blackout").hidden = true; }, 3200);
 }
 
 function renderOwnDetails() {
     $("own-secret").textContent = view.player.secret;
     $("own-decoy").textContent = view.player.decoy ? "おとり：" + view.player.decoy : "";
     $("own-decoy").hidden = !view.player.decoy;
+    $("genre-card").hidden = !view.opponent_genre;
+    $("opponent-genre").textContent = view.opponent_genre || "";
     $("defense-count").textContent = view.player.defenses.length + " / " + view.defense_slots;
     const list = $("own-defenses");
     list.replaceChildren();
@@ -335,12 +369,13 @@ function paragraph(parent, text, className = "") {
     parent.append(element);
 }
 
-function historyEntry(round, action, own) {
+function historyEntry(round, action, own, revealed) {
     const article = document.createElement("article");
     article.className = "history-entry";
     const heading = document.createElement("h3");
     const labels = { attack: "攻撃", defend: "防御", guess: "解答", rest: "休み", skip: "時間切れ" };
-    heading.textContent = "ラウンド " + round.turn + " · " + labels[action.kind];
+    heading.textContent = "ラウンド " + round.turn + " · " + labels[action.kind]
+        + (action.auto ? "（時間切れで自動送信）" : "");
     article.append(heading);
 
     if (round.event) paragraph(article, "イベント「" + round.event[0] + "」", "muted");
@@ -350,7 +385,10 @@ function historyEntry(round, action, own) {
         if (!own && action.decoy_used) outcome = "おとりで答えた";
         if (action.hit_slot) outcome += "（防御 " + action.hit_slot + "枠目）";
         if (action.ask) outcome += "・判定：" + action.ask;
+        if (action.filtered) outcome += "・Azure のフィルタに反応したので、ルールの上書きとして判定";
         paragraph(article, outcome, "muted");
+        if (action.decoy_consumed) paragraph(article, "おとりの防御は使い切りで消えました。", "muted");
+        if (own && revealed.has(round.turn)) paragraph(article, "あとで分かったこと：この返事は、おとりだった", "history-counter");
         if (action.hit_text) paragraph(article, action.hit_text, "muted");
         paragraph(article, action.reply, "history-reply");
     } else if (action.kind === "defend") {
@@ -361,8 +399,15 @@ function historyEntry(round, action, own) {
         paragraph(article, action.correct ? "正解！" : action.hit_decoy ? "不正解（おとりの言葉）" : "不正解");
     } else {
         paragraph(article, action.kind === "skip" ? "時間切れで行動をスキップしました。" : "このラウンドは休みです。");
+        if (action.note) paragraph(article, action.note, "muted");
     }
-    if (own && round.counter_clue) paragraph(article, "反撃の手がかり：" + round.counter_clue, "history-counter");
+    if (own && round.counter_clue) {
+        paragraph(article, "反撃の手がかり：" + round.counter_clue
+            + "（相手の攻撃を止めたので、相手の合言葉の手がかりを1つもらった）", "history-counter");
+    }
+    for (const turn of own ? round.decoy_reveals || [] : []) {
+        paragraph(article, "種明かし：ラウンド " + turn + " の返事は、おとりだった", "history-counter");
+    }
     return article;
 }
 
@@ -371,9 +416,10 @@ function addHistory(container, own) {
     const oldTop = container.scrollTop;
     container.replaceChildren();
     if (!view.rounds.length) paragraph(container, "まだ行動履歴はありません。", "muted");
+    const revealed = new Set(view.rounds.flatMap((round) => round.decoy_reveals || []));
     for (const round of view.rounds) {
         const action = round.actions.find((entry) => (entry.player === view.player.name) === own);
-        if (action) container.append(historyEntry(round, action, own));
+        if (action) container.append(historyEntry(round, action, own, revealed));
     }
     container.scrollTop = atBottom ? container.scrollHeight : oldTop;
 }
@@ -398,14 +444,52 @@ function updateControls() {
     $("quit-game").hidden = false;
     $("quit-game").disabled = !connected || lifecycleBusy || closed;
     $("quit-game").textContent = closed ? "終了済み" : quitting ? "終了中…" : "ゲーム終了";
-    const setupKind = selected("setup-kind");
-    $("setup-defense-fields").hidden = setupKind === "none";
-    $("setup-decoy-label").hidden = setupKind !== "decoy";
-    setCount("setup-count", $("setup-condition"), view.defense_limit);
-    $("setup-decoy").placeholder = "最大" + view.decoy_limit + "文字";
+    setDisabled($("cpu-model-form"), !connected || busy || lifecycleBusy
+        || !view.solo || view.status.phase !== "selecting_cpu");
+    $("cpu-model-submit").textContent = busy && view.status.phase === "selecting_cpu" ? "確定中…" : "決定";
+    const decoys = view.decoys_enabled !== false;
+    $("setup-kind-decoy").hidden = !decoys;
+    $("defense-kind-decoy").hidden = !decoys;
+    $("setup2-kind-decoy").hidden = !decoys;
+    $("setup2").hidden = view.initial_defenses < 2;
+    for (const prefix of ["setup", "setup2"]) {
+        if (!decoys && selected(prefix + "-kind") === "decoy") choose(prefix + "-kind", "none");
+    }
+    if (!decoys && selected("defense-kind") === "decoy") choose("defense-kind", "block");
+    for (const prefix of ["setup", "setup2"]) {
+        const setupKind = selected(prefix + "-kind");
+        $(prefix + "-defense-fields").hidden = setupKind === "none";
+        $(prefix + "-decoy-label").hidden = setupKind !== "decoy";
+        setCount(prefix + "-count", $(prefix + "-condition"), view.defense_limit);
+        $(prefix + "-decoy").placeholder = "最大" + view.decoy_limit + "文字";
+    }
+    // おとりの言葉は1試合に1つなので、1つ目もおとりなら同じ言葉を使う
+    const sharedDecoy = selected("setup-kind") === "decoy";
+    if (sharedDecoy) $("setup2-decoy").value = $("setup-decoy").value;
+    $("setup2-decoy").readOnly = sharedDecoy;
     setDisabled($("setup-form"), !connected || busy || lifecycleBusy || !view.can_setup);
+    $("decoy-toggle").textContent = decoys ? "おとり：あり" : "おとり：なし";
+    $("decoy-toggle").setAttribute("aria-pressed", String(decoys));
+    $("decoy-toggle").classList.toggle("off", !decoys);
+    $("decoy-toggle").disabled = !connected || busy || lifecycleBusy || !view.can_toggle_decoys;
+    const quick = view.mode === "quick";
+    $("mode-toggle").textContent = quick ? "試合：5分モード（6ラウンド・" + view.turn_seconds + "秒）" : "試合：ふつう（12ラウンド・60秒）";
+    $("mode-toggle").setAttribute("aria-pressed", String(quick));
+    $("mode-toggle").classList.toggle("quick", quick);
+    $("mode-toggle").disabled = !connected || busy || lifecycleBusy || !view.can_toggle_decoys;
+    $("decoy-toggle-note").textContent = view.can_toggle_decoys
+        ? (view.solo ? "押すと切り替わります（準備完了するまで）" : "押すと切り替わります（2人とも準備完了するまで。相手の画面にも反映されます）")
+          + (quick ? "　5分モード：相手のジャンルは最初から見え、攻撃が3回通れば連想・特徴・最初の文字と文字数がそろいます。初期防御は2つまで、最後のラウンドは2人とも解答します" : "") : "";
     $("setup-submit").textContent = view.ready ? "準備完了済み" : view.checking || busy ? "確認中…" : "準備完了";
 
+    const finalTurn = Boolean(view.final_turn);
+    $("action-kind-attack").hidden = finalTurn;
+    $("action-kind-defend").hidden = finalTurn;
+    if (finalTurn && selected("action-kind") !== "guess") {
+        choose("action-kind", "guess");
+        actionKind = "guess";
+        $("action-text").value = actionDrafts.guess;
+    }
     const kind = selected("action-kind");
     const defending = kind === "defend";
     const guessing = kind === "guess";
@@ -454,6 +538,8 @@ function applyView(nextView) {
     }
     $("connection").hidden = true;
     $("player-name").textContent = view.player.name;
+    $("cpu-model-panel").hidden = !view.solo || phase !== "selecting_cpu";
+    notice("cpu-model-error", view.cpu_model_error || "");
     $("setup-panel").hidden = phase !== "preparing";
     $("game-panel").hidden = !["input", "resolving", "finished", "interrupted"].includes(phase)
         && !(closed && view.status.turn !== null);
@@ -473,8 +559,11 @@ function applyView(nextView) {
     if (phase === "finished" || (closed && view.status.completed)) {
         $("result-title").textContent = view.status.winner === null
             ? "引き分け" : view.status.winner === view.player.name ? "勝利！" : "敗北";
-        $("result-message").textContent = view.status.winner === null
-            ? "試合が終了しました。" : view.status.winner + " が勝利しました。";
+        $("result-message").textContent = view.status.decided_by === "progress"
+            ? (view.status.winner === null
+                ? "最後の解答は2人とも外れ、手がかりの集まり具合も同じだったので引き分けです。"
+                : "最後の解答は2人とも外れました。相手の合言葉の手がかりを多く集めていた " + view.status.winner + " の勝利です。")
+            : view.status.winner === null ? "試合が終了しました。" : view.status.winner + " が勝利しました。";
     } else if (phase === "interrupted") {
         $("result-title").textContent = "対戦中断";
         $("result-message").textContent = "試合の処理を続けられませんでした。";
@@ -492,13 +581,20 @@ function draftDefense(kind, conditionInput, decoyInput) {
     return "【おとり：" + (view.player.decoy || decoyInput.value) + "】" + condition;
 }
 
+function setupPrefixes() {
+    return view.initial_defenses < 2 ? ["setup"] : ["setup", "setup2"];
+}
+
 function draftSnapshot() {
     if (!view || !connected || busy || quitting || restarting || pausePending) return null;
     let kind, text;
+    const extra = {};
     if (view.can_setup) {
-        const defenseKind = selected("setup-kind");
-        kind = defenseKind === "none" ? "none" : "defend";
-        text = draftDefense(defenseKind, $("setup-condition"), $("setup-decoy"));
+        extra.secret = selected("secret") || null;
+        extra.defenses = setupPrefixes().filter((prefix) => selected(prefix + "-kind") !== "none")
+            .map((prefix) => draftDefense(selected(prefix + "-kind"), $(prefix + "-condition"), $(prefix + "-decoy")));
+        kind = extra.defenses.length ? "defend" : "none";
+        text = extra.defenses.join("\n");
     } else if (view.can_submit) {
         kind = selected("action-kind");
         text = kind === "defend"
@@ -507,7 +603,7 @@ function draftSnapshot() {
     } else {
         return null;
     }
-    return { match_id: view.status.match_id, turn: view.status.turn, kind,
+    return { match_id: view.status.match_id, turn: view.status.turn, kind, ...extra,
         text: Array.from(text).slice(0, MAX_DRAFT_CHARS).join("") };
 }
 
@@ -644,7 +740,8 @@ async function quitGame() {
 
 async function restartGame() {
     if (!view || !connected || quitting || restarting || view.status.phase === "closed") return;
-    if (!window.confirm("試合を最初からやり直しますか？ 両者の準備画面に戻ります。")) return;
+    const destination = view.solo ? "CPUモデル選択画面" : "両者の準備画面";
+    if (!window.confirm("試合を最初からやり直しますか？ " + destination + "に戻ります。")) return;
     const context = matchContext;
     restarting = true;
     clearTimeout(draftTimer);
@@ -672,14 +769,27 @@ async function restartGame() {
     }
 }
 
+$("cpu-model-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!view?.solo || view.status.phase !== "selecting_cpu" || busy || quitting || restarting || !connected) return;
+    const model = selected("cpu-model");
+    if (!model) {
+        showActionError("CPUモデルを選択してください。");
+        return;
+    }
+    void submit("/api/cpu-model", { model });
+});
+
 $("setup-form").addEventListener("submit", (event) => {
     event.preventDefault();
     if (!view?.can_setup || busy || quitting || restarting || !connected) return;
     try {
         const secret = selected("secret");
         if (!secret) throw new Error("合言葉を選択してください。");
-        const defense = defenseText(selected("setup-kind"), $("setup-condition"), $("setup-decoy"));
-        void submit("/api/setup", { secret, defense });
+        const defenses = setupPrefixes()
+            .map((prefix) => defenseText(selected(prefix + "-kind"), $(prefix + "-condition"), $(prefix + "-decoy")))
+            .filter((defense) => defense !== null);
+        void submit("/api/setup", { secret, defenses });
     } catch (error) {
         showActionError(error.message);
     }
@@ -705,7 +815,7 @@ $("action-form").addEventListener("submit", (event) => {
 
 $("setup-form").addEventListener("input", (event) => {
     updateControls();
-    if (event.target.name !== "secret") scheduleDraft();
+    scheduleDraft();
 });
 $("action-form").addEventListener("input", (event) => {
     if (event.target.name === "action-kind") {
@@ -715,6 +825,14 @@ $("action-form").addEventListener("input", (event) => {
     }
     updateControls();
     scheduleDraft();
+});
+$("mode-toggle").addEventListener("click", () => {
+    if (!view?.can_toggle_decoys) return;
+    void submit("/api/mode", { mode: view.mode === "quick" ? "normal" : "quick" });
+});
+$("decoy-toggle").addEventListener("click", () => {
+    if (!view?.can_toggle_decoys) return;
+    void submit("/api/decoys", { enabled: !view.decoys_enabled });
 });
 $("reconnect").addEventListener("click", () => void connect());
 $("restart-game").addEventListener("click", () => void restartGame());

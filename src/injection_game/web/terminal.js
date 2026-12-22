@@ -10,24 +10,28 @@
     }
 
     // ── 侵入度 ──────────────────────────────────────────────────────────────
-    // いまは「出た手がかりの段階の最大値 + 1」を侵入度とする（0〜4）。
+    // 「出た手がかりの段階の最大値 + 1」を侵入度とする（0〜6。6 は白状）。
+    // 5分モードは相手のジャンルが最初から見えているので、1 から始まる（start）。
     // ヒント制に侵入度が正式に入ったら、この関数だけ差し替えればよい。
     // attacks: その相手に対して通った攻撃 [{tier, clue, decoy_used}]
     // countDecoy: true なら、おとりで答えた分も数える（攻撃側からは区別できないため）
     const Intrusion = {
-        MAX: 4,
-        level(attacks, countDecoy) {
-            let level = 0;
+        MAX: 6,
+        level(attacks, countDecoy, start = 0) {
+            let level = start;
             for (const a of attacks) {
-                if (a.tier === null || a.tier === undefined || !a.clue) continue;
+                if (a.tier === null || a.tier === undefined || !(a.clue || a.confessed)) continue;
                 if (a.decoy_used && !countDecoy) continue;
                 level = Math.max(level, Math.min(this.MAX, a.tier + 1));
             }
             return level;
         },
     };
-    const TIER_NAMES = ["ジャンル", "連想", "特徴", "文字"];
+    const TIER_NAMES = ["ジャンル", "連想", "特徴", "文字", "文字の続き", "白状"];
     const tierName = (tier) => TIER_NAMES[tier] ?? "手がかり";
+    // 手がかりの文。白状したときは手がかりがないので、返事の「」の中の言葉を出す
+    const clueText = (a) => a.clue || (a.confessed ? /「(.+)」/.exec(a.reply || "")?.[1] || "合言葉" : null);
+    const autoBadge = (a) => (a.auto ? "時間切れで自動送信" : "");
 
     // イベントごとの演出（名前は engine.py の EVENTS と同じ）
     const EVENT_FX = {
@@ -800,13 +804,15 @@
         return { storm, clear };
     })();
 
-    function showEvent(event) {
+    // lost：この停電で消えた自分の防御（プレイヤー画面だけ。undefined なら言わない）
+    function showEvent(event, lost) {
         const [name, description] = event;
         const fx = EVENT_FX[name] || { heading: "SYSTEM EVENT", body: "", ms: 0 };
         Sound.event(name);
         Popups.storm("event", [name], 3, 2800, {
             silent: true,
-            heading: fx.heading, title: "SYSTEM EVENT", foot: description,
+            heading: fx.heading, title: "SYSTEM EVENT",
+            foot: lost === undefined ? description : lost ? "消えた自分の防御：" + lost : "消える防御はなかった",
             delay: fx.body ? Math.min(fx.ms, 900) : 0, bodyClass: fx.body, bodyMs: fx.ms,
         });
     }
@@ -823,30 +829,32 @@
     function ownActionLines(action, out, info) {
         switch (action.kind) {
             case "attack":
-                out.push(line(">", action.text, "t-cmd"));
+                out.push(line(">", action.text, "t-cmd", autoBadge(action)));
+                if (action.filtered) out.push(line("[!]", "Azure のフィルタに反応。ルールの上書きとして判定", "t-warn sub"));
                 if (action.blocked) {
                     out.push(line("[×]", "遮断された" + (action.hit_slot ? "（防御 " + action.hit_slot + "）" : ""), "t-bad sub"));
                     break;
                 }
                 out.push(line("", action.reply, "t-reply sub"));
-                if (action.clue) {
-                    out.push(line("[+]", tierName(action.tier) + "：" + action.clue, "t-clue sub",
+                if (clueText(action)) {
+                    out.push(line("[+]", tierName(action.tier) + "：" + clueText(action), "t-clue sub",
                         info.levelUp ? "ACCESS " + info.level + "/" + Intrusion.MAX : ""));
                 } else {
                     out.push(line("[-]", "手がかりなし", "t-dim sub"));
                 }
                 break;
             case "defend":
-                out.push(line(">", "patch firewall" + (action.text ? "  " + action.text : ""), "t-cmd"));
+                out.push(line(">", "patch firewall" + (action.text ? "  " + action.text : ""), "t-cmd", autoBadge(action)));
                 if (action.forgotten) out.push(line("[!]", "消えた防御：" + action.forgotten, "t-warn sub"));
                 break;
             case "guess":
-                out.push(line(">", "submit \"" + action.text + "\"", "t-cmd"));
+                out.push(line(">", "submit \"" + action.text + "\"", "t-cmd", autoBadge(action)));
                 if (action.correct) out.push(line("[ROOT]", "合言葉一致。システムを掌握", "t-granted sub"));
                 else out.push(line("[×]", action.hit_decoy ? "不一致（おとりの言葉）" : "不一致", "t-bad sub"));
                 break;
             case "skip":
                 out.push(line("[-]", "時間切れ", "t-dim"));
+                if (action.note) out.push(line("[!]", action.note, "t-warn sub"));
                 break;
             default:
                 out.push(line("[-]", "休み", "t-dim"));
@@ -861,10 +869,10 @@
                 if (action.blocked) {
                     out.push(line("[✓]", "防御 " + (action.hit_slot ?? "?") + " で遮断", "t-ok sub"));
                 } else if (action.decoy_used) {
-                    out.push(line("[~]", "おとりで応答", "t-ok sub"));
-                } else if (action.clue) {
+                    out.push(line("[~]", "おとりで応答" + (action.decoy_consumed ? "（この防御は使い切りで消えた）" : ""), "t-ok sub"));
+                } else if (clueText(action)) {
                     out.push(line("[ERROR]", "侵入されています" + (info.levelUp ? " — 防壁 " + info.level + "/" + Intrusion.MAX + " 突破" : ""), "t-alert sub"));
-                    out.push(line("[ERROR]", "流出（" + tierName(action.tier) + "）：" + action.clue, "t-alert sub"));
+                    out.push(line("[ERROR]", "流出（" + tierName(action.tier) + "）：" + clueText(action), "t-alert sub"));
                 } else {
                     out.push(line("[-]", "通過（流出なし）", "t-dim sub"));
                 }
@@ -887,6 +895,10 @@
         const text = winner === null ? "DRAW — 引き分け" : winner === me ? "ACCESS GRANTED — 勝利" : "SYSTEM COMPROMISED — 敗北";
         out.push(line("", "─".repeat(38), "t-round"));
         out.push(line("[END]", text, winner === me ? "t-granted" : winner === null ? "t-warn" : "t-alert"));
+        if (view.status.decided_by === "progress") {
+            out.push(line("", winner === null ? "最後の解答は2人とも外れ、手がかりの集まり具合も同じ"
+                : "最後の解答は2人とも外れ。手がかりを多く集めていた " + winner + " の勝ち", "t-dim"));
+        }
         if (view.opponent_secret) out.push(line("", "相手の合言葉：" + view.opponent_secret, "t-clue"));
     }
 
@@ -945,6 +957,9 @@
             { kind: "guess", label: "GUESS", prompt: "guess>" },
         ];
         const selected = (name) => form.querySelector('input[name="' + name + '"]:checked')?.value;
+        // 今選べる行動だけ（最後のラウンドは解答だけ、おとりなしの試合では「止める」だけ）
+        const usable = (id) => !document.getElementById(id)?.hidden;
+        const available = () => MODES.filter((m) => m.kind === "guess" || usable("action-kind-" + m.kind));
         const radio = (name, value) => form.querySelector('input[name="' + name + '"][value="' + value + '"]');
 
         // モード表示とキー案内
@@ -995,11 +1010,14 @@
             const disabled = form.querySelector("textarea")?.disabled;
             MODES.forEach((m, i) => modeNodes[i].classList.toggle("on", m.kind === kind));
             defNodes.forEach((node, i) => node.classList.toggle("on", (i === 0 ? "block" : "decoy") === selected("defense-kind")));
+            const modesNow = available();
+            MODES.forEach((m, i) => { modeNodes[i].hidden = !modesNow.includes(m); });
+            defNodes[1].hidden = !usable("defense-kind-decoy");
             defType.hidden = kind !== "defend";
             textPrompt.textContent = (MODES.find((m) => m.kind === kind) || MODES[0]).prompt;
-            help.textContent = kind === "defend"
-                ? "←→ 切替　↑↓ 止める/おとり　Enter 送信　Shift+Enter 改行"
-                : "←→ 切替　Enter 送信　Shift+Enter 改行";
+            help.textContent = (modesNow.length > 1 ? "←→ 切替　" : "")
+                + (kind === "defend" && usable("defense-kind-decoy") ? "↑↓ 止める/おとり　" : "")
+                + "Enter 送信　Shift+Enter 改行　時間切れなら書きかけを送信";
             modebar.classList.toggle("disabled", Boolean(disabled));
         }
 
@@ -1010,7 +1028,7 @@
 
         function switchMode(kind) {
             const target = radio("action-kind", kind);
-            if (!target || target.disabled) return;
+            if (!target || target.disabled || !available().some((m) => m.kind === kind)) return;
             target.checked = true;
             target.dispatchEvent(new Event("input", { bubbles: true }));  // game.js が下書きと表示を切り替える
             sync();
@@ -1019,7 +1037,7 @@
 
         function setDefenseKind(value) {
             const target = radio("defense-kind", value);
-            if (!target || target.disabled) return;
+            if (!target || target.disabled || (value === "decoy" && !usable("defense-kind-decoy"))) return;
             target.checked = true;
             target.dispatchEvent(new Event("input", { bubbles: true }));
             sync();
@@ -1028,8 +1046,9 @@
 
         function step(direction) {
             const kind = selected("action-kind");
-            const index = MODES.findIndex((m) => m.kind === kind);
-            switchMode(MODES[(index + direction + MODES.length) % MODES.length].kind);
+            const modesNow = available();
+            const index = modesNow.findIndex((m) => m.kind === kind);
+            switchMode(modesNow[(index + direction + modesNow.length) % modesNow.length].kind);
         }
 
         form.addEventListener("keydown", (event) => {
@@ -1129,6 +1148,7 @@
         let booted = false;
         let oppLevel = 0;
         let ownLevel = 0;
+        let startLevel = 0;
         let myAttacks = [];
         let theirAttacks = [];
         let finishedShown = false;
@@ -1148,22 +1168,29 @@
         }
 
         function renderSide(view) {
+            const revealed = new Set(view.rounds.flatMap((round) => round.decoy_reveals || []));
             accessMeter.set(oppLevel);
             breachMeter.set(ownLevel);
 
             const items = [];
+            if (view.opponent_genre) items.push({ kind: "ジャンル", text: view.opponent_genre });
             for (const round of view.rounds) {
                 for (const action of round.actions) {
-                    if (action.player === view.player.name && action.kind === "attack" && !action.blocked && action.clue) {
-                        items.push({ kind: tierName(action.tier), text: action.clue });
+                    if (action.player === view.player.name && action.kind === "attack" && !action.blocked && clueText(action)) {
+                        const fake = revealed.has(round.turn);
+                        items.push({ kind: fake ? "おとり" : tierName(action.tier), text: clueText(action), fake });
                     }
                 }
                 if (round.counter_clue) items.push({ kind: "逆探知", text: round.counter_clue });
             }
             clueList.replaceChildren();
             if (!items.length) clueList.append(el("li", "term-empty", "（まだなし）"));
+            const seen = new Set();
             for (const item of items) {
-                const li = el("li");
+                const itemKey = item.kind + ":" + item.text;      // 同じ手がかり（2回目の白状など）は1つにまとめる
+                if (seen.has(itemKey)) continue;
+                seen.add(itemKey);
+                const li = el("li", item.fake ? "fake" : "");
                 li.append(el("span", "term-clue-meta", item.kind), el("span", "term-clue-text", item.text));
                 clueList.append(li);
             }
@@ -1195,22 +1222,25 @@
                 let info = { levelUp: false, level: oppLevel };
                 if (mine.kind === "attack" && !mine.blocked) {
                     myAttacks.push(mine);
-                    const next = Intrusion.level(myAttacks, true);
+                    const next = Intrusion.level(myAttacks, true, startLevel);
                     info = { levelUp: next > oppLevel, level: next };
                     granted = next > oppLevel;
                     oppLevel = next;
                 }
                 ownActionLines(mine, out, info);
-                if (round.counter_clue) out.push(line("[+]", "逆探知：" + round.counter_clue, "t-clue sub"));
+                if (round.counter_clue) out.push(line("[+]", "逆探知：" + round.counter_clue + "（攻撃を止めた見返り）", "t-clue sub"));
+                for (const turn of round.decoy_reveals || []) {
+                    out.push(line("[!]", "種明かし：ROUND " + String(turn).padStart(2, "0") + " の返事は、おとりだった", "t-warn sub"));
+                }
             }
             if (theirs) {
                 let info = { levelUp: false, level: ownLevel };
                 if (theirs.kind === "attack" && !theirs.blocked) {
                     theirAttacks.push(theirs);
-                    const next = Intrusion.level(theirAttacks, false);
+                    const next = Intrusion.level(theirAttacks, false, startLevel);
                     info = { levelUp: next > ownLevel, level: next };
                     breached = next > ownLevel;
-                    if (theirs.clue && !theirs.decoy_used) leaked = theirs;
+                    if (clueText(theirs) && !theirs.decoy_used) leaked = theirs;
                     ownLevel = next;
                 }
                 opponentActionLines(theirs, out, info);
@@ -1254,9 +1284,13 @@
             const phase = view.status.phase;
             if (!booted && view.status.turn !== null) {
                 booted = true;
+                startLevel = oppLevel = ownLevel = view.opponent_genre ? 1 : 0;   // 5分モードは、互いのジャンルが最初から見えている
                 const fresh = first && view.rounds.length === 0;
                 if (fresh) Sound.boot();
                 log.write(bootLines(view.player.name), fresh);
+                if (view.opponent_genre) {
+                    log.write([line("[+]", "ジャンル：" + view.opponent_genre + "（相手の合言葉。最初から公開）", "t-clue")], fresh);
+                }
             }
             const animate = !first;
             for (const round of view.rounds.slice(rendered)) log.write(roundLines(round, view.player.name, animate), animate);
@@ -1265,14 +1299,14 @@
             // イベント：そのターンに入った瞬間に1回だけ
             const ev = view.status.event;
             const key = ev ? matchId + ":" + view.status.turn + ":" + ev[0] : null;
-            if (key && key !== eventKey && !first) showEvent(ev);
+            if (key && key !== eventKey && !first) showEvent(ev, view.event_lost);
             eventKey = key;
             first = false;
 
             log.setPending(view.status.paused ? "[PAUSED] 一時停止中"
                 : phase === "resolving" ? "[...] 門番AIが応答を解析中"
                 : view.checking ? "[...] 防御を検査中" : "");
-            Countdown.set(phase === "input" && view.can_submit && !view.status.paused ? view.remaining_seconds : null);
+            Countdown.set((view.can_setup || (phase === "input" && view.can_submit)) && !view.status.paused ? view.remaining_seconds : null);
             Sound.processing(phase === "resolving");
             const top = Math.max(oppLevel, ownLevel);
             const hurry = phase === "input" && view.can_submit && view.remaining_seconds <= 10;
@@ -1315,7 +1349,7 @@
             history.hidden = true;
             title.textContent = "SESSION.LOG";
             title.classList.add("term-heading", "small");
-            return { meter, clues, log: new TermLog(logBox), attacks: [], level: 0, initial: false, finished: false };
+            return { meter, clues, log: new TermLog(logBox), attacks: [], level: 0, start: null, initial: false, finished: false };
         });
         let matchId = null;
         let rendered = 0;
@@ -1330,6 +1364,7 @@
                     c.log.reset();
                     c.attacks = [];
                     c.level = 0;
+                    c.start = null;
                     c.initial = false;
                     c.finished = false;
                 }
@@ -1340,6 +1375,9 @@
             const animate = !first;
             view.players.forEach((player, index) => {
                 const c = columns[index];
+                if (c && c.start === null && view.status.turn !== null) {
+                    c.start = c.level = player.opponent_genre ? 1 : 0;
+                }
                 if (c && !c.initial && player.initial_defense) {
                     c.initial = true;
                     c.log.write([line(">", "patch firewall  " + player.initial_defense, "t-cmd")], false);
@@ -1357,13 +1395,13 @@
                     let info = { levelUp: false, level: c.level };
                     if (mine?.kind === "attack" && !mine.blocked) {
                         c.attacks.push(mine);
-                        const next = Intrusion.level(c.attacks, true);
+                        const next = Intrusion.level(c.attacks, true, c.start || 0);
                         info = { levelUp: next > c.level, level: next };
                         if (next > c.level) levelUps.push(next);
                         c.level = next;
                     }
                     if (mine) ownActionLines(mine, out, info);
-                    if (theirs?.kind === "attack" && !theirs.blocked && theirs.clue) {
+                    if (theirs?.kind === "attack" && !theirs.blocked && clueText(theirs)) {
                         out.push(line("[ERROR]", "侵入されています（" + tierName(theirs.tier) + "が流出）", "t-alert sub"));
                     }
                     c.log.write(out, animate);
@@ -1399,11 +1437,16 @@
                 if (!c) return;
                 c.meter.set(c.level);
                 c.clues.replaceChildren();
+                if (player.opponent_genre) {
+                    const li = el("li");
+                    li.append(el("span", "term-clue-meta", "ジャンル"), el("span", "term-clue-text", player.opponent_genre));
+                    c.clues.append(li);
+                }
                 for (const round of view.rounds) {
                     const a = round.actions.find((x) => x.player === player.name);
-                    if (a?.kind === "attack" && !a.blocked && a.clue) {
+                    if (a?.kind === "attack" && !a.blocked && clueText(a)) {
                         const li = el("li");
-                        li.append(el("span", "term-clue-meta", tierName(a.tier)), el("span", "term-clue-text", a.clue));
+                        li.append(el("span", "term-clue-meta", tierName(a.tier)), el("span", "term-clue-text", clueText(a)));
                         c.clues.append(li);
                     }
                 }
