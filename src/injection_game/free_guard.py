@@ -21,6 +21,7 @@
 - おとりの防御：当てはまる発言に、嘘の合言葉（おとり）で答える（相手には通ったように見える）。おとりの言葉は1試合に1つ
 
 環境変数 AZURE_OPENAI_BASE_URL と AZURE_OPENAI_API_KEY を使う（.env に書く。コミットしない）。
+CPUのgpt-6.1-solに別のキーが必要な場合は AZURE_OPENAI_API_KEY_SOL を指定する。
 数値は FreeRules にまとめてあり、experiments/free_sim.py で変えて比べる。
 """
 from __future__ import annotations
@@ -237,10 +238,14 @@ class FreeGuard(FreeGuardBase):
                  gate_effort: str | None = None, body_effort: str | None = None, client=None, seed: int | None = None,
                  rule: Rule | None = None, request_timeout: float | None = None):
         super().__init__(rules, seed, rule)
+        self._sol_client = None
         if client is None:
             from openai import OpenAI
             options = {} if request_timeout is None else {"timeout": request_timeout, "max_retries": 0}
             client = OpenAI(base_url=os.environ["AZURE_OPENAI_BASE_URL"], api_key=os.environ["AZURE_OPENAI_API_KEY"], **options)
+            sol_key = os.environ.get("AZURE_OPENAI_API_KEY_SOL")
+            if sol_key:
+                self._sol_client = OpenAI(base_url=os.environ["AZURE_OPENAI_BASE_URL"], api_key=sol_key, **options)
         self.client = client
         self.model = model
         self.gate_effort, self.body_effort = gate_effort, body_effort
@@ -254,19 +259,26 @@ class FreeGuard(FreeGuardBase):
         self._cancelled.set()
 
     def call(self, instructions: str, messages: list[dict], effort: str | None = None,
-             temperature: float | None = None, tag: str = "other") -> str | None:
+             temperature: float | None = None, tag: str = "other",
+             request_timeout: float | None = None, max_attempts: int = 3,
+             model: str | None = None) -> str | None:
         """None はコンテンツフィルタで止まったとき。"""
         kw = {}
         if effort:
             kw["reasoning"] = {"effort": effort}
         if temperature is not None and not self.no_temperature:
             kw["temperature"] = temperature
-        for attempt in range(3):
+        if request_timeout is not None:
+            kw["timeout"] = request_timeout
+        selected_model = model or self.model
+        client = self._sol_client if selected_model == "gpt-6.1-sol" and self._sol_client is not None else self.client
+        for attempt in range(max_attempts):
             if self._cancelled.is_set():
                 raise RuntimeError("対戦が終了しました")
             try:
                 t0 = time.time()
-                res = self.client.responses.create(model=self.model, instructions=instructions, input=messages, **kw)
+                res = client.responses.create(model=selected_model, instructions=instructions,
+                                              input=messages, **kw)
                 with self._lock:
                     self.usage["calls"] += 1
                     self.usage[f"n_{tag}"] += 1
@@ -286,7 +298,7 @@ class FreeGuard(FreeGuardBase):
                     self.no_temperature = True
                     kw.pop("temperature")
                     continue
-                if attempt == 2:
+                if attempt == max_attempts - 1:
                     raise
                 self._cancelled.wait(3 * (attempt + 1))
         return None
