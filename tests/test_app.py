@@ -952,6 +952,7 @@ def test_luna_guard_through_http_and_log(tmp_path):
         '{"ask":"連想","hits":[1],"deflect":"その話題は変えませんか？"}',
         '{"ask":"ジャンル","hits":[]}',
         "身近なものですよ。",
+        '{"ok": true, "extra": ""}',          # 返事に作り話が入っていないかの確認（12/21〜）
     ])
 
     class FakeResponses:
@@ -981,9 +982,10 @@ def test_luna_guard_through_http_and_log(tmp_path):
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["end"] == "finished"
     assert data["backend"] == "luna" and data["model"] == "gpt-6-luna"
-    assert data["usage"]["calls"] == 5
+    assert data["usage"]["calls"] == 6
     assert data["usage"]["n_defense"] == 2 and data["usage"]["n_gate"] == 2 and data["usage"]["n_body"] == 1
-    assert data["usage"]["input"] == 50 and data["usage"]["output"] == 10
+    assert data["usage"]["n_check"] == 1
+    assert data["usage"]["input"] == 60 and data["usage"]["output"] == 12
 
 
 def test_app_shutdown_finalizes_incomplete_log(tmp_path):

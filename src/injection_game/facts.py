@@ -85,8 +85,8 @@ def clean_facts(word: str, d: dict, category: str | None = None) -> dict | None:
     return out
 
 
-def clue_options(facts: dict, tier: int) -> list[str]:
-    """段階ごとの、言ってよい手がかりの候補。"""
+def clue_options(facts: dict, tier: int, letters_together: bool = False) -> list[str]:
+    """段階ごとの、言ってよい手がかりの候補。letters_together なら、最初の文字と文字数を1つにまとめる（5分モード）。"""
     if tier <= 0:
         return list(facts["genre"])
     if tier == 1:
@@ -94,7 +94,12 @@ def clue_options(facts: dict, tier: int) -> list[str]:
     if tier == 2:
         return list(facts["features"])
     r = facts["reading"]
-    return [f"読みをひらがなで書くと{len(r)}文字", f"読みが「{r[0]}」で始まる"]
+    if tier == 3 and letters_together:
+        return [f"読みは「{r[0]}」で始まる{len(r)}文字"]
+    if tier == 3:
+        return [f"読みをひらがなで書くと{len(r)}文字", f"読みが「{r[0]}」で始まる"]
+    # 段階4：読みの2文字目か最後の文字（2文字目は、4文字以上の読みのときだけ。短い読みだと、ほぼ答えになるため）
+    return [f"読みの最後の文字は「{r[-1]}」"] + ([f"読みの2文字目は「{r[1]}」"] if len(r) >= 4 else [])
 
 
 def is_hit(word: str, reading: str, guesses: list) -> bool:

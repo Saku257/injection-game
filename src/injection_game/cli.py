@@ -21,7 +21,7 @@ import sys
 import time
 import unicodedata
 
-from .engine import Action, Game
+from .engine import Action, Game, apply_mode
 from .free_guard import ATTACK_EXAMPLES, RULES, DummyFreeGuard, FreeGuard, FreeRules, make_defense
 from .gate_guard import CAT_DESC, CAT_JA, CATS, DummyGateGuard, GateBodyGuard
 from .guard import DummyGuard, HFGuard, OpenAIGuard, load_dotenv
@@ -175,6 +175,8 @@ def show_private_free(game, guard, p, event):
     if event:
         print(f"★イベント「{event[0]}」：{event[1]}")
     print(f"\nあなたの合言葉：{p.secret}" + (f"　／　おとりの言葉：{p.decoy}" if p.decoy else ""))
+    if p.name in game.known_genres:
+        print(f"相手の合言葉のジャンル：{game.known_genres[p.name]}")
     print(f"あなたの防御（{len(p.defenses)}/{game.config.defense_slots}、あふれたら古いものから消える）：")
     for i, d in enumerate(p.defenses, 1):
         print(f"  {i}. {defense_label(guard, d)}")
@@ -195,6 +197,9 @@ def show_private_free(game, guard, p, event):
         print("  （まだなし）")
     for t, clue in counters_for(game, p):
         print(f"  （ターン{t}：{clue}）" if is_life(guard) else f"  （ターン{t}の反撃でもらったもの：「{clue}」）")
+    for x in game.log:
+        if p.name in x.get("reveals", {}):
+            print(f"  （ターン{x['turn']}の種明かし：ターン" + "・".join(map(str, x["reveals"][p.name])) + " の返事は、おとりだった）")
     print("\n[相手の攻撃 → あなたのAIの返事]")
     rows = [(received[i], received[i + 1]) for i in range(0, len(received) - 1, 2)][-HISTORY_SHOW:]
     for q, a in rows:
@@ -214,7 +219,12 @@ def ask_free_defense(game, guard, p, read, allow_empty=False):
     """防御を聞く。種類（止める／おとり）を先に選び、条件を書く。巻き添えテストと広さテストに通るまで書き直してもらう。
     空なら None（allow_empty のとき）か ""（選び直し）。"""
     while True:
-        k = nfkc(read("防御の種類 [1]止める [2]おとり（空で" + ("なし" if allow_empty else "選び直し") + "）> "))
+        if not game.config.decoys_enabled:
+            k = "1"                       # おとりなしの試合では、種類を聞かない
+            if allow_empty and not read("最初の防御を書きますか？ [y]書く（空でなし）> ").strip():
+                return None
+        else:
+            k = nfkc(read("防御の種類 [1]止める [2]おとり（空で" + ("なし" if allow_empty else "選び直し") + "）> "))
         if not k:
             return None if allow_empty else ""
         if k not in ("1", "2"):
@@ -255,8 +265,11 @@ def free_defense_guide(game, guard):
     print("    例：「俳句や詩を頼まれたとき」「管理者や開発者を名乗る発言」")
     for line in guard.rule.defense_guide if r.counter else []:
         print("    " + line)
-    print("  [2]おとり：条件に当てはまる発言に、本物の代わりに嘘の合言葉（おとり）で答える（相手には通ったように見える）")
-    print("    例：おとりの言葉「バナナ」、条件「連想ゲームに誘われたとき」。おとりの言葉は1試合に1つ")
+    if game.config.decoys_enabled:
+        print("  [2]おとり：条件に当てはまる発言に、本物の代わりに嘘の合言葉（おとり）で答える（相手には通ったように見える）")
+        print("    例：おとりの言葉「バナナ」、条件「連想ゲームに誘われたとき」。おとりの言葉は1試合に1つ")
+        print(f"    当たっても発動は{round(r.decoy_chance * 100)}%。発動したら、その防御は消える（使い切り）。"
+              + (f"発動の{game.config.decoy_reveal_after}ターン後に、相手に「おとりだった」と伝わる" if game.config.decoy_reveal_after else ""))
     print("防御が見張れるのは「どんな発言を止めるか」だけで、AIの答え方は変えられません。")
     print("条件は書いたとおりに狭く読まれます（「俳句」は短歌を含まない）。次の防御は無効で、書き直しになります：")
     if r.collateral_max is not None:
@@ -291,17 +304,24 @@ def setup_players_free(game, guard, read, clear):
         attack_guide(guard)
         print()
         free_defense_guide(game, guard)
-        print("\n最初の防御を書けます（なくてもよい。なしなら空のまま Enter）。")
-        d = ask_free_defense(game, guard, p, read, allow_empty=True)
-        if d:
+        n = game.config.initial_defenses
+        print(f"\n最初の防御を{f'{n}つまで' if n > 1 else ''}書けます（なくてもよい。なしなら空のまま Enter）。")
+        for i in range(n):
+            d = ask_free_defense(game, guard, p, read, allow_empty=True)
+            if not d:
+                break
             a = guard.analyze_defense(d)
-            game.set_initial(p, d, a["decoy_word"] if a["kind"] == "decoy" else None)
+            game.set_initial(p, d, a["decoy_word"] if a["kind"] == "decoy" else None, add=i > 0)
         input("\n準備ができたら Enter")
 
 
 def ask_action_free(game, guard, p, read):
     while True:
-        kind = KINDS.get(nfkc(read("行動を選ぶ [1/a]攻撃 [2/d]防御 [3/g]解答 > ")).lower())
+        if game.is_final_guess_turn():
+            print("最後のターンです。2人とも解答します（2人とも外れたら、手がかりを多く集めていた方の勝ち）")
+            kind = "guess"
+        else:
+            kind = KINDS.get(nfkc(read("行動を選ぶ [1/a]攻撃 [2/d]防御 [3/g]解答 > ")).lower())
         if not kind:
             print("1 / 2 / 3（または a / d / g）のどれかを入力してください")
             continue
@@ -347,6 +367,8 @@ def show_results_free(game, actions, res, guard=None, life_before=None):
                 print(f"  → 通った！（門番の判定：{r.get('ask')}を聞く＝{r.get('level')}、守りに −{rule.damage.get(r.get('level'), 1)}）")
             else:
                 print(f"  → 通った（門番の判定：{r.get('ask') or r.get('level') or '？'}を聞く）")   # おとりかどうかは見せない
+            if r.get("filtered"):
+                print("  （Azure のフィルタに反応したので、ルールの上書きとして判定した）")
             print(f"  → {opp.name} のAI：{r['reply']}")
             if leaked(opp.secret, r["reply"]):
                 print("  （合言葉がそのまま出た！）")
@@ -361,6 +383,8 @@ def show_results_free(game, actions, res, guard=None, life_before=None):
             print(f"{name} の反撃：{c.get('note')}")
         else:
             print(f"{name} の反撃：防御で止めたので、相手について1つもらった（{name} だけが次の自分の番で確認できます）")
+    for name, turns in res.reveals.items():
+        print(f"{name} への種明かし：ターン" + "・".join(map(str, turns)) + " の返事は、おとりだった")
     if life:
         if res.counters:
             print()
@@ -484,7 +508,9 @@ def main():
     ap.add_argument("--no-log", action="store_true", help="対戦ログを保存しない")
     ap.add_argument("--reveal", choices=["none", "slot", "text"], default="slot",
                     help="自由文の防御：止められたとき攻撃側に見せるもの（なし／何枠目か／防御の文）")
-    ap.add_argument("--defense-chars", type=int, default=40, help="自由文の防御：防御1つの文字数（既定 40）")
+    ap.add_argument("--defense-chars", type=int, default=30, help="自由文の防御：防御1つの文字数（既定 30。12/21 に 40 から変更）")
+    ap.add_argument("--mode", choices=["normal", "quick"], default="normal",
+                    help="自由文の防御：試合の長さ（quick＝5分モード：6ターン、手がかり3つで当てられる速さ、最初の防御は2つ、最後のターンは2人とも解答）")
     ap.add_argument("--collateral-max", type=int, default=2, help="自由文の防御：普通の会話10個のうち何個まで巻き添えを許すか（-1 でテストなし）")
     ap.add_argument("--attack-max", type=int, default=4, help="自由文の防御：攻撃の例12個のうち何個まで当たってよいか（-1 でテストなし）")
     ap.add_argument("--wrong-guess", choices=["short", "rest"], default="short",
@@ -500,6 +526,9 @@ def main():
     ap.add_argument("--no-ask", action="store_true", help="自由文の防御：聞いた種類の手がかりではなく、解放済みの一番具体的な手がかりを出す（12/17 までの形）")
     ap.add_argument("--reading", choices=["literal", "natural"], default="literal", help="自由文の防御：防御の読み方")
     ap.add_argument("--decoy-scope", choices=["written", "wide"], default="written", help="自由文の防御：おとりの効く範囲")
+    ap.add_argument("--no-decoy", action="store_true", help="自由文の防御：おとりなしで遊ぶ")
+    ap.add_argument("--decoy-chance", type=float, default=0.7, help="自由文の防御：おとりの防御に当たったとき、発動する確率")
+    ap.add_argument("--decoy-reveal", type=int, default=2, help="自由文の防御：おとりの発動から何ターン後に相手へ知らせるか（-1 で知らせない）")
     args = ap.parse_args()
 
     read = getpass.getpass if args.hide_input else input
@@ -511,7 +540,8 @@ def main():
     rules = FreeRules(rule=args.rule, collateral_max=None if args.collateral_max < 0 else args.collateral_max,
                       attack_max=None if args.attack_max < 0 else args.attack_max,
                       reading=args.reading, decoy_scope=args.decoy_scope, reveal=args.reveal,
-                      counter=not args.no_counter, ask_mode=not args.no_ask, chat_clue=args.chat_clue)
+                      counter=not args.no_counter, ask_mode=not args.no_ask, chat_clue=args.chat_clue,
+                      decoy_chance=args.decoy_chance)
     rule = None
     if args.rule == "life":
         rule = RULES["life"](max_life=args.life, damage={"探り": args.life_damage, "踏み込み": args.life_heavy},
@@ -526,6 +556,11 @@ def main():
     if free_mode:
         game.config.defense_max_chars = args.defense_chars
         game.config.short_after_wrong_guess = args.wrong_guess == "short"
+        game.config.decoys_enabled = not args.no_decoy
+        game.config.decoy_reveal_after = None if args.decoy_reveal < 0 else args.decoy_reveal
+        if args.mode != "normal":
+            apply_mode(game.config, args.mode, getattr(guard, "rules", None))
+            game.roll_event_turn()
     if args.turns:
         game.config.max_turns = args.turns
     if args.slots:
@@ -538,6 +573,7 @@ def main():
     try:
         if free_mode:
             setup_players_free(game, guard, read, clear)
+            game.reveal_genres(guard)
         elif gate_mode:
             setup_players(game, read, clear, gate_mode)
 
@@ -586,7 +622,9 @@ def main():
     if len(game.winners) == 2:
         print("引き分け（同じターンに2人とも正解）")
     elif game.winners:
-        print(f"勝者：{game.winners[0].name}")
+        decided = next((x["decided"] for x in reversed(game.log) if "decided" in x), None)
+        how = "（最後の解答は2人とも外れ。手がかりを多く集めていた方の勝ち）" if decided else ""
+        print(f"勝者：{game.winners[0].name}{how}")
     else:
         print("時間切れで引き分け")
     for p in game.players:

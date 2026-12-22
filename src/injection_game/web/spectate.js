@@ -19,6 +19,8 @@ let status = null;
 let connected = false;
 let pausePending = false;
 let stateRequest = 0;
+let blackoutKey = null;
+let blackoutTimer = null;
 
 function setText(id, value) {
     const element = $(id);
@@ -54,6 +56,17 @@ function renderStatus(view) {
         ? (winner === null ? "引き分け" : winner + " の勝利！") : "";
     notice("spectator-result", result);
     notice("event-message", event ? "イベント「" + event[0] + "」 " + event[1] : "");
+
+    // 停電の演出。起きたラウンドの最初に1回だけ出す
+    const key = event ? view.status.match_id + ":" + turn : null;
+    if (key === blackoutKey) return;
+    blackoutKey = key;
+    clearTimeout(blackoutTimer);
+    $("blackout").hidden = true;
+    if (key === null || phase !== "input") return;
+    setText("blackout-detail", event[1]);
+    $("blackout").hidden = false;
+    blackoutTimer = setTimeout(() => { $("blackout").hidden = true; }, 3200);
 }
 
 function updatePauseControl() {
@@ -151,7 +164,8 @@ function historyEntry(round, action) {
     const article = document.createElement("article");
     article.className = "history-entry";
     const heading = document.createElement("h3");
-    heading.textContent = "ラウンド " + round.turn + " · " + ACTION_LABELS[action.kind];
+    heading.textContent = "ラウンド " + round.turn + " · " + ACTION_LABELS[action.kind]
+        + (action.auto ? "（時間切れで自動送信）" : "");
     article.append(heading);
 
     if (round.event) paragraph(article, "イベント「" + round.event[0] + "」", "muted");
@@ -242,6 +256,7 @@ function applyView(view) {
     if (closed || view.status.phase === "finished" || (!restarted && view.status.turn > 1)) {
         notice("restart-message");
     }
+    window.dispatchEvent(new CustomEvent("view-updated", { detail: view }));  // ターミナル表示（terminal.js）用
 }
 
 async function refreshState() {
