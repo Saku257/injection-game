@@ -539,6 +539,9 @@
         return api;
     })();
 
+    // 侵入度（1〜6）を、警告音の深刻さ（1〜4）に直す。4（約5秒のサイレン）は最後の防壁だけ
+    const alarmSeverity = (level) => (level >= Intrusion.MAX ? 4 : Math.min(3, Math.ceil(level / 2)));
+
     // 下の行に置く SE / BGM の切り替え
     function soundToggles() {
         const make = (label, get, toggle) => {
@@ -941,6 +944,7 @@
         document.addEventListener("keydown", (event) => {
             const target = map[event.key];
             if (!target || target.disabled || target.hidden) return;
+            if (event.altKey || event.ctrlKey || event.metaKey) return;   // Alt+F4 などはブラウザに任せる
             event.preventDefault();
             target.click();
         });
@@ -1255,9 +1259,9 @@
                 } else if (leaked) {
                     const msgs = ["侵入されています", "BREACH DETECTED", "DATA LEAK: " + tierName(leaked.tier), "UNAUTHORIZED ACCESS"];
                     if (breached) msgs.unshift("FIREWALL " + lvlOwn + "/" + Intrusion.MAX + " DOWN");
-                    // 突破のたびに鳴らす。最後の防壁（4/4）は長く・大きく・ウィンドウも多く
-                    const severity = breached ? lvlOwn : 0;
-                    const final = severity >= Intrusion.MAX;
+                    // 突破のたびに鳴らす。最後の防壁（6/6、白状）は長く・大きく・ウィンドウも多く
+                    const severity = breached ? alarmSeverity(lvlOwn) : 0;
+                    const final = breached && lvlOwn >= Intrusion.MAX;
                     if (final) msgs.unshift("FIREWALL DESTROYED", "CRITICAL BREACH");
                     out.push(effect(() => Popups.storm("danger", msgs, final ? 16 : breached ? 5 + lvlOwn : 3, final ? 4600 : 2200, { severity })));
                 } else if (granted) {
@@ -1331,8 +1335,44 @@
     }
 
     // ── 観戦画面 ──────────────────────────────────────────────────────────
+    // 全画面の切り替えボタン（F4）。Esc でも戻る。
+    function addFullscreenButton() {
+        if (!document.fullscreenEnabled) return;
+        const button = el("button", "", "全画面");
+        button.id = "toggle-fullscreen";
+        button.type = "button";
+        button.addEventListener("click", () => {
+            const change = document.fullscreenElement
+                ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+            change.catch(() => {});
+        });
+        document.addEventListener("fullscreenchange", () => {
+            button.textContent = document.fullscreenElement ? "全画面を終了" : "全画面";
+        });
+        document.body.append(button);
+    }
+
+    // 欄の高さが変わっても、最新の行を見ていたなら最新の行に留める。
+    function keepAtBottom(box) {
+        let pinned = true;
+        let size = "";
+        const follow = () => {
+            const now = box.clientWidth + "x" + box.clientHeight;
+            if (now === size) {
+                pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+                return;
+            }
+            size = now;   // 欄の大きさが変わったことによるずれは、利用者のスクロールとみなさない
+            if (pinned) box.scrollTop = box.scrollHeight;
+        };
+        box.addEventListener("scroll", follow);
+        new ResizeObserver(follow).observe(box);
+    }
+
     function setupSpectator() {
-        buildFunctionBar([["F2", "pause-game"], ...soundToggles()]);
+        document.body.classList.add("term-spectate");
+        addFullscreenButton();
+        buildFunctionBar([["F2", "pause-game"], ["F4", "toggle-fullscreen"], ...soundToggles()]);
         const columns = [1, 2].map((n) => {
             const section = document.getElementById("spectator-player-" + n);
             const history = document.getElementById("player-" + n + "-history");
@@ -1346,6 +1386,7 @@
             const logBox = el("div", "term-log term-spectator-log");
             logBox.tabIndex = 0;
             history.after(logBox);
+            keepAtBottom(logBox);
             history.hidden = true;
             title.textContent = "SESSION.LOG";
             title.classList.add("term-heading", "small");
@@ -1410,7 +1451,7 @@
             if (animate && view.rounds.length > rendered) {
                 const actions = view.rounds[view.rounds.length - 1].actions;
                 if (actions.some((a) => a.kind === "guess" && a.correct)) Sound.granted(true);
-                else if (levelUps.length) Sound.alarm(Math.max(...levelUps));
+                else if (levelUps.length) Sound.alarm(alarmSeverity(Math.max(...levelUps)));
                 else if (actions.some((a) => a.kind === "attack" && !a.blocked && a.clue)) Sound.alarm(0);
                 else if (actions.some((a) => a.kind === "attack" && a.blocked)) Sound.shield();
                 else Sound.ok();
