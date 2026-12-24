@@ -591,3 +591,27 @@ body.term-heat main { animation: term-heat 1.8s ease-in-out; }
 /* ラウンドの区切り線は、狭い画面でも折り返さない */
 .t-round { overflow: hidden; }
 .t-round .term-text { white-space: nowrap; }
+
+/* ── 観戦画面を1画面に収める（ページのスクロールなし。残りの高さを履歴が使う） ── */
+@media (min-width: 901px) {
+    /* 文字の大きさは画面の大きさに合わせる */
+    html:has(> body.term-spectate) { font-size: clamp(11px, min(1.7vh, 1vw), 40px); }
+    body.term.term-spectate { height: 100vh; height: 100dvh; display: flex; flex-direction: column; overflow: hidden; padding: 0; font-size: 1.125rem; }
+    body.term.term-spectate main { flex: 1; min-height: 0; width: calc(100% - 40px); max-width: none; margin: 0 auto; padding: 0; display: flex; flex-direction: column; }
+    body.term.term-spectate main > :not(.spectator-grid) { flex: none; }
+    body.term.term-spectate .header-inner { width: calc(100% - 40px); max-width: none; }
+    body.term.term-spectate .term-fbar { position: static; flex: none; }
+    body.term.term-spectate .spectator-grid { flex: 1; min-height: 0; margin: 0; grid-template-rows: minmax(0, 1fr); }
+    body.term.term-spectate .spectator-player { min-height: 0; padding-top: 4px; padding-bottom: 6px; display: flex; flex-direction: column; overflow: hidden; }
+    body.term.term-spectate .spectator-player > * { flex: none; }
+    /* 防御や手がかりが増えすぎたときは、その欄の中だけがスクロールする */
+    body.term.term-spectate .spectator-defenses,
+    body.term.term-spectate .term-spectator-clues { flex: 0 1 auto; min-height: 3.4em; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--t-line) transparent; }
+    body.term.term-spectate .spectator-input-text { max-height: 4.8em; }
+    body.term.term-spectate .term-spectator-log { flex: 1 1 0; height: auto; min-height: 34%; }
+}
+/* 全画面のときは上端の題名の行を消して、そのぶん広く使う */
+html:fullscreen > body.term.term-spectate .site-header { display: none; }
+@media (display-mode: fullscreen) {
+    body.term.term-spectate .site-header { display: none; }
+}

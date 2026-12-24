@@ -93,8 +93,9 @@
     }
 
     // ── 音：効果音とBGM。音声ファイルは使わず、ブラウザの Web Audio でその場で合成する ──────────
-    // ブラウザの決まりで、最初にクリックかキー入力があるまでは鳴らない。下の行の SE / BGM で切り替えられる。
+    // 自動再生が制限されている場合は、画面内の操作で再生を開始する。下の行の SE / BGM で切り替えられる。
     const Sound = (() => {
+        const AC = window.AudioContext || window.webkitAudioContext;
         const load = (key, fallback) => {
             try {
                 const v = localStorage.getItem("term-sound-" + key);
@@ -120,7 +121,6 @@
 
         function ensure() {
             if (!ctx) {
-                const AC = window.AudioContext || window.webkitAudioContext;
                 if (!AC) return null;
                 ctx = new AC();
                 const comp = ctx.createDynamicsCompressor();
@@ -152,8 +152,8 @@
                 noiseBuf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
                 const data = noiseBuf.getChannelData(0);
                 for (let i = 0; i < data.length; i += 1) data[i] = Math.random() * 2 - 1;
+                ctx.addEventListener("statechange", syncSound);
             }
-            if (ctx.state === "suspended") void ctx.resume();
             return ctx;
         }
         const running = () => ctx && ctx.state === "running";
@@ -361,6 +361,7 @@
             }
 
             function tick() {
+                if (!running()) return;
                 if (next < ctx.currentTime - 0.3) next = ctx.currentTime + 0.05;  // 裏に回っていた間の分はとばす
                 while (next < ctx.currentTime + 0.15) {
                     schedule(step, next);
@@ -397,33 +398,56 @@
             };
         })();
 
-        // 最初のクリック・キー入力で音を使えるようにする
-        const unlock = () => {
-            if (!ensure()) return;
-            const begin = () => { if (bgmOn) Bgm.start(); };
-            if (ctx.state === "running") begin();
-            else void ctx.resume().then(begin);
-            window.removeEventListener("pointerdown", unlock, true);
-            window.removeEventListener("keydown", unlock, true);
-        };
-        window.addEventListener("pointerdown", unlock, true);
+        function syncSound() {
+            if (bgmOn) Bgm.start(); else Bgm.stop();
+            window.dispatchEvent(new Event("sound-state-changed"));
+        }
+
+        function unlock() {
+            if ((!sfxOn && !bgmOn) || running() || !ensure()) return;
+            if (running()) {
+                syncSound();
+                return;
+            }
+            // 自動再生が拒否されると resume() が完了しないこともあるため、次の操作でも再試行する。
+            void ctx.resume().then(syncSound, syncSound);
+        }
+        window.addEventListener("pointerdown", (event) => {
+            if (event.pointerType === "mouse") unlock();
+        }, true);
+        window.addEventListener("pointerup", (event) => {
+            if (event.pointerType !== "mouse") unlock();
+        }, true);
+        window.addEventListener("touchend", unlock, true);
         window.addEventListener("keydown", unlock, true);
+        window.addEventListener("click", unlock, true);
+        window.addEventListener("pageshow", unlock);
+        document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) unlock();
+        });
 
         const api = {
             get sfxOn() { return sfxOn; },
             get bgmOn() { return bgmOn; },
+            get ready() { return Boolean(running()); },
+            get available() { return Boolean(AC); },
+            unlock,
             toggleSfx() {
                 sfxOn = !sfxOn;
                 save("sfx", sfxOn);
                 if (!sfxOn) Object.keys(loops).forEach(stop);
-                else api.ok();
+                else {
+                    unlock();
+                    api.ok();
+                }
+                syncSound();
                 return sfxOn;
             },
             toggleBgm() {
                 bgmOn = !bgmOn;
                 save("bgm", bgmOn);
-                ensure();
-                if (bgmOn) Bgm.start(); else Bgm.stop();
+                unlock();
+                syncSound();
                 return bgmOn;
             },
             // 攻撃などを送信したとき：データを送り出す「ピピピッ…シュッ」
@@ -539,13 +563,24 @@
         return api;
     })();
 
+    // 侵入度（1〜6）を、警告音の深刻さ（1〜4）に直す。4（約5秒のサイレン）は最後の防壁だけ
+    const alarmSeverity = (level) => (level >= Intrusion.MAX ? 4 : Math.min(3, Math.ceil(level / 2)));
+
     // 下の行に置く SE / BGM の切り替え
     function soundToggles() {
         const make = (label, get, toggle) => {
             const button = el("button", "term-sound-toggle");
             button.type = "button";
-            const render = () => { button.textContent = label + ":" + (get() ? "ON" : "OFF"); };
-            button.addEventListener("click", () => { toggle(); render(); });
+            const render = () => {
+                const enabled = get();
+                const state = !Sound.available ? "N/A" : !enabled ? "OFF" : Sound.ready ? "ON" : "WAIT";
+                button.textContent = label + ":" + state;
+                button.setAttribute("aria-pressed", String(enabled));
+                button.title = state === "WAIT" ? "再生待機中。クリックで音声設定をOFFにします。" :
+                    state === "N/A" ? "このブラウザでは音声再生を利用できません。" : "クリックで音声設定を切り替えます。";
+            };
+            button.addEventListener("click", toggle);
+            window.addEventListener("sound-state-changed", render);
             render();
             return button;
         };
@@ -553,6 +588,18 @@
             ["F6", make("SE", () => Sound.sfxOn, () => Sound.toggleSfx())],
             ["F7", make("BGM", () => Sound.bgmOn, () => Sound.toggleBgm())],
         ];
+    }
+
+    function soundResumeButton() {
+        const button = el("button", "term-sound-resume", "音声を再開");
+        button.type = "button";
+        const render = () => {
+            button.hidden = !Sound.available || Sound.ready || (!Sound.sfxOn && !Sound.bgmOn);
+        };
+        button.addEventListener("click", Sound.unlock);
+        window.addEventListener("sound-state-changed", render);
+        render();
+        return button;
     }
 
     // ── 画面全体の効果：文字の雨・ブラウン管のざらつき・ときどき走るノイズ ──────
@@ -941,6 +988,7 @@
         document.addEventListener("keydown", (event) => {
             const target = map[event.key];
             if (!target || target.disabled || target.hidden) return;
+            if (event.altKey || event.ctrlKey || event.metaKey) return;   // Alt+F4 などはブラウザに任せる
             event.preventDefault();
             target.click();
         });
@@ -1127,7 +1175,7 @@
         side.append(cluesWin, sysWin);
         root.append(logPanel, side);
         gamePanel.prepend(root);
-        buildFunctionBar([["F2", "pause-game"], ["F8", "restart-game"], ["F10", "quit-game"], ...soundToggles()]);
+        buildFunctionBar([["F2", "pause-game"], ["F8", "restart-game"], ["F10", "quit-game"], ...soundToggles()], soundResumeButton());
         const onPromptView = setupPrompt();
         // 送信したとき（攻撃・防御・解答・準備完了）
         for (const id of ["action-form", "setup-form"]) {
@@ -1255,9 +1303,9 @@
                 } else if (leaked) {
                     const msgs = ["侵入されています", "BREACH DETECTED", "DATA LEAK: " + tierName(leaked.tier), "UNAUTHORIZED ACCESS"];
                     if (breached) msgs.unshift("FIREWALL " + lvlOwn + "/" + Intrusion.MAX + " DOWN");
-                    // 突破のたびに鳴らす。最後の防壁（4/4）は長く・大きく・ウィンドウも多く
-                    const severity = breached ? lvlOwn : 0;
-                    const final = severity >= Intrusion.MAX;
+                    // 突破のたびに鳴らす。最後の防壁（6/6、白状）は長く・大きく・ウィンドウも多く
+                    const severity = breached ? alarmSeverity(lvlOwn) : 0;
+                    const final = breached && lvlOwn >= Intrusion.MAX;
                     if (final) msgs.unshift("FIREWALL DESTROYED", "CRITICAL BREACH");
                     out.push(effect(() => Popups.storm("danger", msgs, final ? 16 : breached ? 5 + lvlOwn : 3, final ? 4600 : 2200, { severity })));
                 } else if (granted) {
@@ -1331,8 +1379,44 @@
     }
 
     // ── 観戦画面 ──────────────────────────────────────────────────────────
+    // 全画面の切り替えボタン（F4）。Esc でも戻る。
+    function addFullscreenButton() {
+        if (!document.fullscreenEnabled) return;
+        const button = el("button", "", "全画面");
+        button.id = "toggle-fullscreen";
+        button.type = "button";
+        button.addEventListener("click", () => {
+            const change = document.fullscreenElement
+                ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+            change.catch(() => {});
+        });
+        document.addEventListener("fullscreenchange", () => {
+            button.textContent = document.fullscreenElement ? "全画面を終了" : "全画面";
+        });
+        document.body.append(button);
+    }
+
+    // 欄の高さが変わっても、最新の行を見ていたなら最新の行に留める。
+    function keepAtBottom(box) {
+        let pinned = true;
+        let size = "";
+        const follow = () => {
+            const now = box.clientWidth + "x" + box.clientHeight;
+            if (now === size) {
+                pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+                return;
+            }
+            size = now;   // 欄の大きさが変わったことによるずれは、利用者のスクロールとみなさない
+            if (pinned) box.scrollTop = box.scrollHeight;
+        };
+        box.addEventListener("scroll", follow);
+        new ResizeObserver(follow).observe(box);
+    }
+
     function setupSpectator() {
-        buildFunctionBar([["F2", "pause-game"], ...soundToggles()]);
+        document.body.classList.add("term-spectate");
+        addFullscreenButton();
+        buildFunctionBar([["F2", "pause-game"], ["F4", "toggle-fullscreen"], ...soundToggles()], soundResumeButton());
         const columns = [1, 2].map((n) => {
             const section = document.getElementById("spectator-player-" + n);
             const history = document.getElementById("player-" + n + "-history");
@@ -1346,6 +1430,7 @@
             const logBox = el("div", "term-log term-spectator-log");
             logBox.tabIndex = 0;
             history.after(logBox);
+            keepAtBottom(logBox);
             history.hidden = true;
             title.textContent = "SESSION.LOG";
             title.classList.add("term-heading", "small");
@@ -1410,7 +1495,7 @@
             if (animate && view.rounds.length > rendered) {
                 const actions = view.rounds[view.rounds.length - 1].actions;
                 if (actions.some((a) => a.kind === "guess" && a.correct)) Sound.granted(true);
-                else if (levelUps.length) Sound.alarm(Math.max(...levelUps));
+                else if (levelUps.length) Sound.alarm(alarmSeverity(Math.max(...levelUps)));
                 else if (actions.some((a) => a.kind === "attack" && !a.blocked && a.clue)) Sound.alarm(0);
                 else if (actions.some((a) => a.kind === "attack" && a.blocked)) Sound.shield();
                 else Sound.ok();
@@ -1467,4 +1552,5 @@
     startCrt();
     if (isSpectator) setupSpectator();
     else if (document.getElementById("game-panel")) setupPlayer();
+    Sound.unlock();
 })();
